@@ -1,0 +1,831 @@
+#!/usr/bin/env python3
+"""Plan motorcycle fuel stops along a route, from real stations and distances."""
+import argparse
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import threading
+import urllib.error
+import urllib.parse
+import urllib.request
+from bisect import bisect_left
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, time, timedelta
+
+ROUTES_URL = "https://routes.googleapis.com/directions/v2:computeRoutes"
+SEARCH_URL = "https://places.googleapis.com/v1/places:searchText"
+ROUTE_FIELDS = ("routes.distanceMeters,routes.legs.distanceMeters,"
+                "routes.polyline.encodedPolyline")
+STATION_FIELDS = ",".join(
+    ["nextPageToken"]
+    + ["places." + f for f in (
+        "id", "displayName", "formattedAddress", "location", "businessStatus",
+        "rating", "userRatingCount", "regularOpeningHours", "currentOpeningHours",
+        "fuelOptions")]
+)
+KEYCHAIN_SERVICE = "moto-fuel-google-key"
+METERS_PER_MILE = 1609.344
+EARTH_MILES = 3958.8
+# Google returns only a sample (about 30 stations) for a long piece of route, well
+# under its documented 60 limit. A 418-mile freeway route gave 144 stations in
+# 85-mile pieces and 265 in 20-mile ones, so pieces are short and gaps re-searched.
+SEGMENT_MILES = 20
+RECHECK_GAP_MILES = 15   # search again inside any gap longer than this
+MIN_REVIEWS = 10         # with no fuel prices, fewer reviews than this is doubtful
+SAME_PASS_MILES = 10     # route returns to a station after this: a second pass
+
+# Fleet-card or non-gasoline sites a rider can't count on.
+NOT_PUBLIC = re.compile(r"pacific pride|\bcfn\b|card ?lock|petrocard|\bcng\b", re.I)
+
+TRAVEL_CENTER = re.compile(
+    r"flying j|\bpilot\b|love'?s|\bta\b|petro\b|space age|travel (center|stop|plaza)"
+    r"|truck (stop|plaza)|truck & travel", re.I)
+
+MPH = 65                 # average moving speed, for arrival estimates
+STOP_MINUTES = 18
+THIN_MILES = 25          # no usable station for this long: thin
+DRY_MILES = 50           # and for this long: dry, so top off before it
+GOOD_RATING = 4.2
+ENOUGH_REVIEWS = 20
+LINK_STOPS = 9           # most waypoints Google allows in one Maps link
+LINK_LENGTH = 2048       # and its most characters
+MCP_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+MCP_SEARCH_LIMIT = 300   # station searches per server run, over all calls
+
+
+class FuelError(Exception):
+    pass
+
+
+# --- Google -----------------------------------------------------------------
+
+def get_key():
+    key = os.environ.get("GOOGLE_MAPS_API_KEY", "").strip()
+    if not key and sys.platform == "darwin":
+        found = subprocess.run(
+            ["security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-w"],
+            capture_output=True, text=True)
+        key = found.stdout.strip() if found.returncode == 0 else ""
+    if not key:
+        raise FuelError("No Google key found. Set GOOGLE_MAPS_API_KEY or add it to "
+                        f"the Keychain as '{KEYCHAIN_SERVICE}' (see README).")
+    return key
+
+
+class Google:
+    """Makes the calls, and refuses to go past max_requests station searches."""
+
+    def __init__(self, key, max_requests=100):
+        self.key = key
+        self.max_requests = max_requests
+        self.searches = 0
+        self.lock = threading.Lock()
+
+    def post(self, url, body, fields):
+        request = urllib.request.Request(
+            url, data=json.dumps(body).encode(), method="POST",
+            headers={"Content-Type": "application/json",
+                     "X-Goog-Api-Key": self.key, "X-Goog-FieldMask": fields})
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                return json.load(response)
+        except urllib.error.HTTPError as err:
+            text = err.read().decode(errors="replace")
+            try:
+                text = json.loads(text)["error"]["message"]
+            except (ValueError, KeyError, TypeError):
+                text = text[:300]
+            raise FuelError(f"Google returned {err.code}: {text}") from None
+        except (urllib.error.URLError, TimeoutError) as err:
+            raise FuelError(f"Couldn't reach Google: {err}") from None
+
+    def route(self, origin, destination, via=()):
+        if len(via) > 10:
+            raise FuelError("Use 10 via stops or fewer (more costs a higher rate).")
+        found = self.directions({"address": origin}, {"address": destination},
+                                [{"address": stop} for stop in via], ROUTE_FIELDS)
+        route = Route(decode(found["polyline"]["encodedPolyline"]),
+                      found["distanceMeters"] / METERS_PER_MILE)
+        mile = 0
+        for stop, leg in zip(via, found["legs"]):
+            mile += leg["distanceMeters"] / METERS_PER_MILE
+            route.via.append((mile, {"address": stop}))
+        return route
+
+    def leg_miles(self, start, end, via=()):
+        """Google's driving miles between two waypoints."""
+        found = self.directions(start, end, list(via), "routes.distanceMeters")
+        return found.get("distanceMeters", 0) / METERS_PER_MILE
+
+    def directions(self, start, end, via, fields):
+        body = {"origin": start, "destination": end, "travelMode": "DRIVE",
+                "routingPreference": "TRAFFIC_UNAWARE"}
+        if "polyline" in fields:   # Google rejects the setting otherwise
+            body["polylineQuality"] = "HIGH_QUALITY"
+        if via:
+            body["intermediates"] = via
+        routes = self.post(ROUTES_URL, body, fields).get("routes")
+        if not routes:
+            raise FuelError("Google found no route between those places.")
+        return routes[0]
+
+    def stations(self, points):
+        """Every result Google gives for one piece of route."""
+        body = {"textQuery": "gas station", "includedType": "gas_station",
+                "strictTypeFiltering": True, "pageSize": 20,
+                "searchAlongRouteParameters":
+                    {"polyline": {"encodedPolyline": encode(points)}}}
+        found = []
+        while True:
+            with self.lock:
+                if self.searches >= self.max_requests:
+                    raise FuelError(f"Stopped at {self.max_requests} station searches. "
+                                    "Raise --max-requests to allow more.")
+                self.searches += 1
+            page = self.post(SEARCH_URL, body, STATION_FIELDS)
+            found += page.get("places", [])
+            token = page.get("nextPageToken")
+            if not token:
+                return found
+            body = dict(body, pageToken=token)
+
+
+# --- Geometry ---------------------------------------------------------------
+
+def decode(text):
+    points, lat, lng, i = [], 0, 0, 0
+    while i < len(text):
+        delta = []
+        for _ in range(2):
+            shift = value = 0
+            while True:
+                byte = ord(text[i]) - 63
+                i += 1
+                value |= (byte & 31) << shift
+                shift += 5
+                if byte < 32:
+                    break
+            delta.append(~(value >> 1) if value & 1 else value >> 1)
+        lat += delta[0]
+        lng += delta[1]
+        points.append((lat / 1e5, lng / 1e5))
+    return points
+
+
+def encode(points):
+    out, last = [], (0, 0)
+    for point in points:
+        now = tuple(round(c * 1e5) for c in point)
+        for a, b in zip(now, last):
+            value = (a - b) << 1
+            if a < b:
+                value = ~value
+            while value >= 32:
+                out.append(chr((32 | (value & 31)) + 63))
+                value >>= 5
+            out.append(chr(value + 63))
+        last = now
+    return "".join(out)
+
+
+def miles_between(a, b):
+    lat1, lng1, lat2, lng2 = map(math.radians, (*a, *b))
+    h = (math.sin((lat2 - lat1) / 2) ** 2
+         + math.cos(lat1) * math.cos(lat2) * math.sin((lng2 - lng1) / 2) ** 2)
+    return 2 * EARTH_MILES * math.asin(math.sqrt(min(1, h)))
+
+
+def between(a, b, t):
+    return (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t)
+
+
+class Route:
+    CHUNK = 100
+
+    def __init__(self, points, miles):
+        if len(points) < 2 or miles <= 0:
+            raise FuelError("That route has no length.")
+        self.points, self.miles, self.via = points, miles, []
+        marks = [0.0]
+        for a, b in zip(points, points[1:]):
+            marks.append(marks[-1] + miles_between(a, b))
+        # Drawn lines cut corners slightly; stretch to Google's road distance.
+        scale = miles / marks[-1]
+        self.marks = [m * scale for m in marks]
+        self.boxes = []
+        for i in range(0, len(points) - 1, self.CHUNK):
+            part = points[i:i + self.CHUNK + 1]
+            lats, lngs = [p[0] for p in part], [p[1] for p in part]
+            self.boxes.append((i, min(lats), max(lats), min(lngs), max(lngs)))
+
+    def point_at(self, mile):
+        i = max(1, min(bisect_left(self.marks, mile), len(self.marks) - 1))
+        span = self.marks[i] - self.marks[i - 1]
+        t = (mile - self.marks[i - 1]) / span if span else 0
+        return between(self.points[i - 1], self.points[i], max(0, min(1, t)))
+
+    def cut(self, start, end):
+        inside = [p for p, m in zip(self.points, self.marks) if start < m < end]
+        return [self.point_at(start), *inside, self.point_at(end)]
+
+    def segments(self, target=SEGMENT_MILES):
+        count = max(1, round(self.miles / target))
+        size = self.miles / count
+        return [(i * size, (i + 1) * size) for i in range(count)]
+
+    def passes(self, place, max_off):
+        """(mile, miles off route) for each time the route goes by a place."""
+        lat, lng = place
+        per_lat = math.radians(1) * EARTH_MILES
+        per_lng = per_lat * math.cos(math.radians(lat))
+        pad_lat, pad_lng = max_off / per_lat, max_off / per_lng
+        groups, last = [], None
+        for first, south, north, west, east in self.boxes:
+            if not (south - pad_lat <= lat <= north + pad_lat
+                    and west - pad_lng <= lng <= east + pad_lng):
+                continue
+            for i in range(first, min(first + self.CHUNK, len(self.points) - 1)):
+                a, b = self.points[i], self.points[i + 1]
+                ax, ay = (a[1] - lng) * per_lng, (a[0] - lat) * per_lat
+                dx, dy = (b[1] - a[1]) * per_lng, (b[0] - a[0]) * per_lat
+                length = dx * dx + dy * dy
+                t = max(0, min(1, -(ax * dx + ay * dy) / length)) if length else 0
+                off = math.hypot(ax + t * dx, ay + t * dy)
+                if off > max_off:
+                    continue
+                mile = self.marks[i] + t * (self.marks[i + 1] - self.marks[i])
+                if last is None or mile - last > SAME_PASS_MILES:
+                    groups.append((mile, off))
+                elif off < groups[-1][1]:
+                    groups[-1] = (mile, off)
+                last = mile
+        return groups
+
+
+# --- Stations ---------------------------------------------------------------
+
+def premium(place):
+    """'yes', 'not listed' (other grades are priced), or 'unknown' (no data)."""
+    types = {p.get("type") for p in place.get("fuelOptions", {}).get("fuelPrices", [])}
+    if "PREMIUM" in types:
+        return "yes"
+    return "not listed" if types & {"REGULAR_UNLEADED", "MIDGRADE"} else "unknown"
+
+
+def open_24h(place):
+    """True, False, or None when Google has no hours."""
+    periods = place.get("regularOpeningHours", {}).get("periods")
+    if not periods:
+        return None
+    return len(periods) == 1 and "close" not in periods[0]
+
+
+def doubt(place):
+    """Why a rider shouldn't count on this place for gas, or '' if it looks fine."""
+    if place.get("businessStatus") == "CLOSED_TEMPORARILY":
+        return "temporarily closed"
+    if NOT_PUBLIC.search(place.get("displayName", {}).get("text", "")):
+        return "cardlock/CNG"
+    if premium(place) == "unknown" and place.get("userRatingCount", 0) < MIN_REVIEWS:
+        return "unverified"
+    return ""
+
+
+def gaps(miles, start, end):
+    """(length, from, to) between neighbouring stations, ends included."""
+    marks = [start, *sorted(m for m in miles if start <= m <= end), end]
+    return [(b - a, a, b) for a, b in zip(marks, marks[1:])]
+
+
+def merge(places):
+    """One place per street address: a pump and its shop are often listed apart."""
+    groups = {}
+    for place in places:
+        address = place.get("formattedAddress", "")
+        key = address.lower() if address[:1].isdigit() else place["id"]
+        groups.setdefault(key, []).append(place)
+    # Best listing: usable, then has fuel data, then most reviewed.
+    return [max(group, key=lambda p: (not doubt(p), premium(p) != "unknown",
+                                      p.get("userRatingCount", 0)))
+            for group in groups.values()]
+
+
+def build(places, route, max_off):
+    stations = []
+    for place in merge(p for p in places
+                       if p.get("businessStatus") != "CLOSED_PERMANENTLY"):
+        for mile, off in route.passes(where(place), max_off):
+            stations.append({
+                "id": place["id"], "mile": mile, "off_route": off,
+                "name": place.get("displayName", {}).get("text", "(no name)"),
+                "address": place.get("formattedAddress", ""),
+                "rating": place.get("rating"), "reviews": place.get("userRatingCount", 0),
+                "open_24h": open_24h(place), "premium": premium(place),
+                "doubt": doubt(place), "raw": place})
+    return sorted(stations, key=lambda s: s["mile"])
+
+
+def usable_miles(stations):
+    return [s["mile"] for s in stations if not s["doubt"]]
+
+
+def find_stations(google, route, max_off):
+    """Stations sorted by mile. Every long gap has been searched on its own."""
+    places, checked = {}, set()
+    with ThreadPoolExecutor(6) as pool:
+        for found in pool.map(lambda part: google.stations(route.cut(*part)),
+                              route.segments()):
+            places.update((p["id"], p) for p in found)
+    while True:
+        stations = build(places.values(), route, max_off)
+        todo = [(a, b) for length, a, b in gaps(usable_miles(stations), 0, route.miles)
+                if length > RECHECK_GAP_MILES and (a, b) not in checked]
+        if not todo:
+            return stations
+        for a, b in todo:
+            checked.add((a, b))
+            places.update((p["id"], p) for p in google.stations(route.cut(a, b)))
+
+
+def where(place):
+    return place["location"]["latitude"], place["location"]["longitude"]
+
+
+# --- Opening hours ----------------------------------------------------------
+
+def hours(place, day, today=None):
+    """Opening spans [(from, to)] around a date, or None when Google has no hours.
+
+    Google's current hours include holidays but cover only the next 7 days.
+    """
+    today = today or date.today()
+    current = place.get("currentOpeningHours", {}).get("periods")
+    regular = place.get("regularOpeningHours", {}).get("periods")
+    if current and today <= day < today + timedelta(7):
+        def moment(point):
+            d = point["date"]
+            at = datetime(d["year"], d["month"], d["day"],
+                          point.get("hour", 0), point.get("minute", 0))
+            # 'Truncated' means still open when the 7 days run out.
+            return at + timedelta(days=1) if point.get("truncated") and at.hour else at
+        if all("date" in p.get(edge, {"date": 1}) for p in current for edge in ("open", "close")):
+            return [(moment(p["open"]), moment(p["close"]) if "close" in p else datetime.max)
+                    for p in current]
+    if not regular:
+        return None
+    spans = []
+    for period in regular:
+        if "close" not in period:
+            return [(datetime.min, datetime.max)]
+        opens, closes = ((p["day"] * 24 + p.get("hour", 0)) * 60 + p.get("minute", 0)
+                         for p in (period["open"], period["close"]))
+        length = timedelta(minutes=(closes - opens) % (7 * 24 * 60))
+        for back in range(-1, 8):
+            start = day - timedelta(back)
+            if start.isoweekday() % 7 == period["open"]["day"]:
+                at = datetime.combine(start, time(period["open"].get("hour", 0),
+                                                  period["open"].get("minute", 0)))
+                spans.append((at, at + length))
+    return spans
+
+
+def closed(place, day, arrive=None, today=None):
+    """True if closed that day, or at the arrival time or an hour after it.
+
+    None means unknown. The extra hour allows for running late.
+    """
+    if arrive:
+        answers = []
+        for at in (arrive, arrive + timedelta(hours=1)):
+            spans = hours(place, at.date(), today)
+            if spans is None:
+                return None
+            answers.append(any(a <= at < b for a, b in spans))
+        return not all(answers)
+    spans = hours(place, day, today)
+    if spans is None:
+        return None
+    noon = datetime.combine(day, time(12))
+    return not any(a.date() == day or a <= noon < b for a, b in spans)
+
+
+# --- Choosing stops ---------------------------------------------------------
+
+class Rules:
+    def __init__(self, low=70, target=100, high=115, day=None, depart=None, today=None):
+        if not 0 < low <= target <= high:
+            raise FuelError("Leg lengths must go up: min, target, max.")
+        self.low, self.target, self.high = low, target, high
+        self.day, self.depart, self.today = day, depart, today
+
+    def arrival(self, mile, stops_before):
+        if not (self.day and self.depart):
+            return None
+        return datetime.combine(self.day, self.depart) + timedelta(
+            hours=mile / MPH, minutes=stops_before * STOP_MINUTES)
+
+    def closed(self, station, stops_before):
+        if not self.day:
+            return None
+        return closed(station["raw"], self.day,
+                      self.arrival(station["mile"], stops_before), self.today)
+
+    def leg_cost(self, miles, last):
+        if miles > self.target:
+            return (miles - self.target) / 5
+        if last:
+            return 0
+        return (self.target - miles) / 20 + max(0, self.low - miles) / 5
+
+
+def station_cost(s):
+    """How much worse than ideal: 24h travel center, 4.2+ stars, premium, at the exit."""
+    cost = {True: 0, None: 1.5, False: 2}[s["open_24h"]]
+    if not TRAVEL_CENTER.search(s["name"]):
+        cost += 1
+    if s["reviews"] < ENOUGH_REVIEWS or not s["rating"]:
+        cost += 2.5
+    elif s["rating"] < 3.5:
+        cost += 6
+    elif s["rating"] < 4:
+        cost += 2.5
+    elif s["rating"] < GOOD_RATING:
+        cost += 1
+    cost += {"yes": 0, "unknown": 1, "not listed": 2.5}[s["premium"]]
+    return cost + max(0, s["off_route"] - 0.5) * 2
+
+
+def choose(stations, miles, rules, known):
+    """The best chain of stops: [index, ...] into stations.
+
+    Compared in order: miles over the limit, stops that would be closed, number of
+    stops, then quality. 'known' holds Google's distance for legs already checked.
+    """
+    start, end = -1, len(stations)
+    mile = lambda i: 0 if i == start else miles if i == end else stations[i]["mile"]
+    quality = [station_cost(s) for s in stations]
+    layer, best = {start: ((0, 0, 0, 0), [])}, None
+    # Two legs in a row that fit in one tank never need the stop between them,
+    # so no sensible plan has more stops than this.
+    for count in range(int(2 * miles / rules.high) + 3):
+        following = {}
+        for i, (cost, path) in layer.items():
+            over_end = max(0, known.get((i, end), miles - mile(i)) - rules.high)
+            leg = known.get((i, end), miles - mile(i))
+            total = (round(cost[0] + over_end, 3), cost[1], count,
+                     cost[3] + rules.leg_cost(leg, True))
+            if best is None or total < best[0]:
+                best = (total, path)
+        for j in range(len(stations)):
+            shut = int(rules.closed(stations[j], count) is True)
+            for i, (cost, path) in layer.items():
+                if mile(i) >= mile(j):
+                    continue
+                leg = known.get((i, j), mile(j) - mile(i))
+                total = (round(cost[0] + max(0, leg - rules.high), 3), cost[1] + shut,
+                         count + 1, cost[3] + quality[j] + rules.leg_cost(leg, False))
+                if j not in following or total < following[j][0]:
+                    following[j] = (total, path + [j])
+        # Another stop can't help once a plan has no long legs and no closed stops.
+        if best[0][:2] == (0, 0) or not following:
+            break
+        layer = following
+    return best[1]
+
+
+def plan(google, origin, destination, route, stations, rules):
+    """Choose stops, check every leg with Google, and choose again if one is long."""
+    usable = [s for s in stations if not s["doubt"]]
+    start, end, known = -1, len(usable), {}
+
+    def check(leg):
+        a, b = leg
+        low = 0 if a == start else usable[a]["mile"]
+        high = route.miles if b == end else usable[b]["mile"]
+        return google.leg_miles(
+            {"address": origin} if a == start else {"placeId": usable[a]["id"]},
+            {"address": destination} if b == end else {"placeId": usable[b]["id"]},
+            [stop for mile, stop in route.via if low < mile < high])
+
+    while True:
+        path = [start, *choose(usable, route.miles, rules, known), end]
+        legs = list(zip(path, path[1:]))
+        new = [leg for leg in legs if leg not in known]
+        if not new:
+            return [usable[i] for i in path[1:-1]], [known[leg] for leg in legs]
+        with ThreadPoolExecutor(6) as pool:
+            known.update(zip(new, pool.map(check, new)))
+
+
+def stretches(stations, route, rules):
+    """Gaps of THIN_MILES or more between stations usable on the travel day."""
+    miles = [s["mile"] for s in stations if not s["doubt"]
+             and not (rules.day and closed(s["raw"], rules.day, None, rules.today))]
+    return [g for g in gaps(miles, 0, route.miles) if g[0] >= THIN_MILES]
+
+
+def flags(stops, legs, bare, route, rules):
+    """Warnings for each row: every stop, then the destination."""
+    rows = []
+    ends = [s["mile"] for s in stops] + [route.miles]
+    for i, leg in enumerate(legs):
+        notes = []
+        if leg > rules.high:
+            notes.append(f"OVER {rules.high:g} MILES")
+        elif leg > rules.target:
+            notes.append("long leg")
+        if i < len(stops):
+            s = stops[i]
+            ahead = [g[0] for g in bare if g[1] < ends[i + 1] and g[2] > s["mile"]]
+            if ahead and max(ahead) >= DRY_MILES:
+                notes.append(f"MUST TOP OFF: {max(ahead):.0f} dry miles ahead")
+            elif ahead:
+                notes.append(f"thin: {max(ahead):.0f} miles without gas ahead")
+            shut = rules.closed(s, i)
+            if shut:
+                notes.append("CLOSED AT ARRIVAL" if rules.depart else "CLOSED THAT DAY")
+            elif rules.day and shut is None:
+                notes.append("hours unknown")
+            if s["premium"] != "yes":
+                notes.append("premium " + s["premium"])
+            if not s["rating"] or s["reviews"] < ENOUGH_REVIEWS:
+                notes.append("few reviews")
+            elif s["rating"] < 4:
+                notes.append("low rating")
+        rows.append(notes)
+    return rows
+
+
+# --- Command line -----------------------------------------------------------
+
+def map_links(origin, destination, route, stops):
+    """Google Maps directions links through every stop, split to fit its limits."""
+    points = [(s["mile"], s["address"], s["id"]) for s in stops]
+    points += [(mile, stop["address"], "") for mile, stop in route.via]
+    points = [(origin, ""), *((a, i) for _, a, i in sorted(points)), (destination, "")]
+
+    def link(part):
+        query = {"api": 1, "travelmode": "driving",
+                 "origin": part[0][0], "destination": part[-1][0]}
+        if part[0][1]:
+            query["origin_place_id"] = part[0][1]
+        if part[-1][1]:
+            query["destination_place_id"] = part[-1][1]
+        if part[1:-1]:
+            query["waypoints"] = "|".join(address for address, _ in part[1:-1])
+            # IDs must pair up with waypoints, so send them only if all have one.
+            if all(place for _, place in part[1:-1]):
+                query["waypoint_place_ids"] = "|".join(place for _, place in part[1:-1])
+        return "https://www.google.com/maps/dir/?" + urllib.parse.urlencode(query)
+
+    links, at = [], 0
+    while at < len(points) - 1:
+        end = min(at + LINK_STOPS + 1, len(points) - 1)
+        while end > at + 1 and len(link(points[at:end + 1])) > LINK_LENGTH:
+            end -= 1
+        links.append(link(points[at:end + 1]))
+        at = end
+    return links
+
+
+def plan_text(origin, destination, route, stations, stops, legs, rules):
+    lines = []
+    say = lines.append
+    bare = stretches(stations, route, rules)
+    notes = flags(stops, legs, bare, route, rules)
+    mile = 0
+    say(f"{'#':>2} {'Mile':>6} {'Leg':>5}  {'Arrive':<9} Stop")
+    for i, leg in enumerate(legs):
+        mile += leg
+        at = rules.arrival(mile, i)
+        clock = at.strftime("%a %H:%M") if at else "-"
+        last = i == len(stops)
+        name = destination if last else f"{stops[i]['name']}, {stops[i]['address']}"
+        say(f"{'' if last else i + 1:>2} {mile:6.0f} {leg:5.0f}  {clock:<9} {name}")
+        detail = [] if last else [
+            f"{stops[i]['rating']} stars ({stops[i]['reviews']})" if stops[i]["rating"]
+            else "no rating",
+            {True: "24h", False: "not 24h", None: "24h unknown"}[stops[i]["open_24h"]]]
+        if detail + notes[i]:
+            say(" " * 27 + " | ".join(detail + notes[i]))
+    say(f"\n{sum(legs):.0f} miles, {len(stops)} fuel stops. Assumes a full tank at the "
+          "start. Leg miles are Google's driving distances.")
+    if stops or legs[0] <= rules.high:
+        say(f"You arrive with about {max(0, rules.high - legs[-1]):.0f} miles left before "
+              f"your {rules.high:g}-mile limit.")
+    for length, a, b in bare:
+        kind = "Dry" if length >= DRY_MILES else "Thin"
+        say(f"{kind} stretch: {length:.0f} miles, from mile {a:.0f} to {b:.0f}.")
+        for s in stations:
+            if a < s["mile"] < b and s["doubt"]:
+                say(f"  Not counted, {s['doubt']}: {s['name']}, {s['address']} "
+                      f"(mile {s['mile']:.0f})")
+    if not rules.day:
+        say("Opening hours weren't checked. Add --date (and --depart) to check them.")
+    elif rules.depart:
+        say(f"Arrival times assume {MPH} mph and {STOP_MINUTES} minutes per fuel stop, "
+              "with no meals, in the starting point's time zone. After a zone change, "
+              "check hours yourself.")
+    links = map_links(origin, destination, route, stops)
+    for n, link in enumerate(links, 1):
+        say(f"\nGoogle Maps{f' part {n} of {len(links)}' if len(links) > 1 else ''}: {link}")
+    say("Data: Google Maps")
+    if max(legs) > rules.high:
+        say(f"\nNOT SAFE AS PLANNED: a leg is over {rules.high:g} miles and no usable "
+              "station can split it. Change the route or carry fuel.")
+    return "\n".join(lines)
+
+
+def list_text(route, stations, searches):
+    lines = []
+    say = lines.append
+    say(f"{'Mile':>6}  {'Off':>4}  {'Rating':<11} {'24h':<4} {'Premium':<11} Station")
+    for s in stations:
+        rating = f"{s['rating']} ({s['reviews']})" if s["rating"] else "-"
+        hours = {True: "yes", False: "no", None: "?"}[s["open_24h"]]
+        note = f" [{s['doubt'].upper()}]" if s["doubt"] else ""
+        say(f"{s['mile']:6.1f}  {s['off_route']:4.1f}  {rating:<11} {hours:<4} "
+              f"{s['premium']:<11} {s['name']}{note}, {s['address']}")
+    usable = usable_miles(stations)
+    gap, start, end = max(gaps(usable, 0, route.miles))
+    say(f"\n{route.miles:.0f} miles, {len(stations)} stations ({len(usable)} usable), "
+          f"{searches} station searches used.")
+    say(f"Longest stretch without a usable station: {gap:.0f} miles "
+          f"(mile {start:.0f} to {end:.0f}).")
+    say("'Off' is straight-line miles from the route. Data: Google Maps")
+    return "\n".join(lines)
+
+
+# --- MCP server ---------------------------------------------------------------
+
+TOOL = {
+    "name": "plan_fuel_stops",
+    "title": "Plan motorcycle fuel stops",
+    "description": (
+        "Plan fuel stops for one motorcycle riding day, using real gas stations and Google "
+        "driving distances. Use this instead of estimating fuel legs from exit numbers or "
+        "memory. Returns each stop's leg miles, street address, rating, 24-hour status and "
+        "warnings (over the leg limit, mandatory top-off, closed, premium not listed), plus a "
+        "Google Maps link. Call it once per riding day; each call uses about 7 paid Google "
+        "searches per 100 miles. Keep every warning when reporting the plan."),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "origin": {"type": "string", "description": "Start, ideally a street address"},
+            "destination": {"type": "string", "description": "End, ideally a street address"},
+            "via": {"type": "array", "items": {"type": "string"}, "maxItems": 10,
+                    "description": "Places the route must pass through, in order"},
+            "date": {"type": "string", "description": "Travel day, YYYY-MM-DD"},
+            "depart": {"type": "string",
+                       "description": "Start time, 24-hour HH:MM. Needs date."},
+            "min_leg": {"type": "number", "description": "Miles, default 70"},
+            "target_leg": {"type": "number", "description": "Miles, default 100"},
+            "max_leg": {"type": "number", "description": "Hard limit in miles, default 115"},
+        },
+        "required": ["origin", "destination"],
+    },
+    "annotations": {"readOnlyHint": True, "openWorldHint": True},
+}
+
+
+class Server:
+    """A minimal MCP server over stdio: one JSON message per line."""
+
+    def __init__(self, connect=lambda limit: Google(get_key(), limit)):
+        self.connect = connect
+        self.left = MCP_SEARCH_LIMIT
+
+    def call(self, args):
+        for name in ("origin", "destination"):
+            if not isinstance(args.get(name), str) or not args[name].strip():
+                raise FuelError(f"'{name}' is required.")
+        via = args.get("via") or []
+        if not isinstance(via, list) or not all(isinstance(v, str) for v in via):
+            raise FuelError("'via' must be a list of places.")
+        if args.get("depart") and not args.get("date"):
+            raise FuelError("'depart' needs 'date'.")
+        try:
+            day = date.fromisoformat(args["date"]) if args.get("date") else None
+            depart = time.fromisoformat(args["depart"]) if args.get("depart") else None
+            legs = [float(args.get(name) or usual) for name, usual in
+                    (("min_leg", 70), ("target_leg", 100), ("max_leg", 115))]
+        except (TypeError, ValueError) as err:
+            raise FuelError(f"Bad value: {err}") from None
+        if self.left <= 0:
+            raise FuelError(f"This session has used its {MCP_SEARCH_LIMIT} station searches. "
+                            "Restart the server to continue.")
+        google = self.connect(min(100, self.left))
+        try:
+            return run_plan(google, args["origin"], args["destination"], via,
+                            Rules(*legs, day=day, depart=depart))[0]
+        finally:
+            self.left -= google.searches
+
+    def answer(self, message):
+        """The reply to one message, or None if it needs none."""
+        if not isinstance(message, dict) or "method" not in message:
+            return None
+        if "id" not in message:
+            return None
+        method, params = message["method"], message.get("params") or {}
+        reply = {"jsonrpc": "2.0", "id": message["id"]}
+        if method == "initialize":
+            asked = params.get("protocolVersion")
+            reply["result"] = {
+                "protocolVersion": asked if asked in MCP_VERSIONS else MCP_VERSIONS[0],
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "moto-fuel", "version": "0.1.0"}}
+        elif method == "ping":
+            reply["result"] = {}
+        elif method == "tools/list":
+            reply["result"] = {"tools": [TOOL]}
+        elif method == "tools/call" and params.get("name") == TOOL["name"]:
+            try:
+                text, failed = self.call(params.get("arguments") or {}), False
+            except FuelError as err:
+                text, failed = str(err), True
+            except Exception as err:   # keep serving; the details go to the log
+                print(f"moto-fuel: {err!r}", file=sys.stderr)
+                text, failed = f"The planner failed ({type(err).__name__}).", True
+            reply["result"] = {"content": [{"type": "text", "text": text}], "isError": failed}
+        elif method == "tools/call":
+            reply["error"] = {"code": -32602, "message": f"Unknown tool: {params.get('name')}"}
+        else:
+            reply["error"] = {"code": -32601, "message": f"Method not found: {method}"}
+        return reply
+
+    def serve(self, lines, out):
+        for line in lines:
+            if not line.strip():
+                continue
+            try:
+                reply = self.answer(json.loads(line))
+            except ValueError:
+                reply = {"jsonrpc": "2.0", "id": None,
+                         "error": {"code": -32700, "message": "Parse error"}}
+            if reply:
+                out.write(json.dumps(reply) + "\n")
+                out.flush()
+
+
+def run_plan(google, origin, destination, via, rules, max_off=2):
+    """(plan as text, whether every leg is within the limit)"""
+    route = google.route(origin, destination, via)
+    stations = find_stations(google, route, max_off)
+    stops, legs = plan(google, origin, destination, route, stations, rules)
+    return (plan_text(origin, destination, route, stations, stops, legs, rules),
+            max(legs) <= rules.high)
+
+
+def main():
+    if sys.argv[1:] == ["--mcp"]:
+        Server().serve(sys.stdin, sys.stdout)
+        return
+    parser = argparse.ArgumentParser(
+        description=__doc__, epilog="Run with only --mcp to serve AI apps over MCP.")
+    parser.add_argument("origin")
+    parser.add_argument("destination")
+    parser.add_argument("--via", action="append", default=[], help="stop on the way; repeatable")
+    parser.add_argument("--max-off", type=float, default=2, help="miles from route (default 2)")
+    parser.add_argument("--max-requests", type=int, default=100,
+                        help="most station-search requests to make (default 100)")
+    parser.add_argument("--legs", type=float, nargs=3, default=(70, 100, 115),
+                        metavar=("MIN", "TARGET", "MAX"), help="miles (default 70 100 115)")
+    parser.add_argument("--date", type=date.fromisoformat, help="travel day, YYYY-MM-DD")
+    parser.add_argument("--depart", type=time.fromisoformat, help="start time, HH:MM (24h)")
+    parser.add_argument("--all", action="store_true",
+                        help="list every station instead of planning stops")
+    parser.add_argument("--inspect", action="store_true",
+                        help="print one raw station and a count of fuel data, not the table")
+    args = parser.parse_args()
+    if args.depart and not args.date:
+        parser.error("--depart needs --date")
+    try:
+        rules = Rules(*args.legs, day=args.date, depart=args.depart)
+        google = Google(get_key(), args.max_requests)
+        if not (args.all or args.inspect):
+            text, safe = run_plan(google, args.origin, args.destination, args.via, rules,
+                                  args.max_off)
+            print(text)
+            sys.exit(0 if safe else 2)
+        route = google.route(args.origin, args.destination, args.via)
+        stations = find_stations(google, route, args.max_off)
+    except FuelError as err:
+        sys.exit(str(err))
+    if args.inspect:
+        unique = {s["id"]: s for s in stations}.values()
+        priced = [s for s in unique if s["premium"] != "unknown"]
+        if unique:
+            print(json.dumps((priced or list(unique))[0]["raw"], indent=2))
+        for answer in ("yes", "not listed", "unknown"):
+            print(f"premium {answer}: {sum(s['premium'] == answer for s in unique)}")
+        print(f"hours known: {sum(s['open_24h'] is not None for s in unique)} of {len(unique)}")
+        return
+    print(list_text(route, stations, google.searches))
+
+
+if __name__ == "__main__":
+    main()

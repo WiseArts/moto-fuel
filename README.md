@@ -1,0 +1,124 @@
+# moto-fuel
+
+Fuel stops for motorcycle trips, planned from real stations and Google's driving
+distances instead of guesses.
+
+An AI trip planner once told me a leg was about 100 miles. It had worked that out
+from freeway exit numbers. Google Maps said 141, which is past what my bike can
+do on a tank. This tool exists so that can't happen quietly: it measures every
+leg, and if no station can keep a leg under your limit, it says so.
+
+One Python file, no dependencies, Python 3.9+. Works from the command line or as
+an MCP tool for AI apps.
+
+## What you get
+
+Made-up example:
+
+     #   Mile   Leg  Arrive    Stop
+     1     98    98  Sat 07:30 Example Travel Center, 100 Example Rd, Sampletown
+                               4.4 stars (812) | 24h | MUST TOP OFF: 62 dry miles ahead
+          171    73  Sat 08:55 Exampleville
+
+Plus thin and dry stretches, and a Google Maps link through every stop to send to
+your phone. Trips with more than nine stops get several links.
+
+## Set up
+
+1. In [Google Cloud](https://console.cloud.google.com/), create a project with
+   billing, and enable **Routes API** and **Places API (New)**.
+2. Create an API key and restrict it to those two APIs.
+3. Set a budget alert, and a daily quota on Places Text Search. The alert only
+   emails you; the quota is what stops spending.
+4. Give the tool your key: set `GOOGLE_MAPS_API_KEY`, or on a Mac store it in the
+   Keychain (it prompts for the key):
+
+       security add-generic-password -a "$USER" -s moto-fuel-google-key -w
+
+Your key stays on your computer and is sent only to Google.
+
+## Use
+
+    python3 fuel.py "Fallon, NV" "Delta, UT"
+    python3 fuel.py "Fallon, NV" "Delta, UT" --date 2027-06-05 --depart 06:00
+    python3 fuel.py "Fallon, NV" "Delta, UT" --via "Eureka, NV"
+    python3 fuel.py "Fallon, NV" "Delta, UT" --all   # every station
+
+- `--legs MIN TARGET MAX`: leg lengths in miles (default 70 100 115). **Set MAX for
+  your own bike**, below its real range.
+- `--date`: avoids stations closed that day. `--depart` checks them at your arrival
+  time and an hour after.
+- `--max-off`: how far from the route to look, in miles (default 2).
+- `--max-requests`: stops a run before it makes more station searches than this
+  (default 100).
+- `--inspect`: prints one raw station, to see what Google returns.
+
+The exit code is 2 when a leg is over MAX.
+
+### In AI apps (MCP)
+
+`fuel.py --mcp` serves one tool, `plan_fuel_stops`. For Claude Code:
+
+    claude mcp add --scope user moto-fuel -- python3 /full/path/to/fuel.py --mcp
+
+Other apps take the same command in their MCP settings. A server run stops after
+300 station searches, so a looping agent can't run up a bill.
+
+## How it chooses
+
+In this order: never go over MAX if stations allow it, avoid stations closed on
+the day, make the fewest stops, then pick the best stations (24 hours, travel
+centers, 4.2+ stars with enough reviews, premium, close to the exit). It checks
+every chosen leg against Google's driving distance and chooses again if one is
+over MAX.
+
+Flags: MUST TOP OFF (50+ miles without gas ahead), thin (25+), closed, long leg,
+premium unknown or not listed, low rating, few reviews. Cardlock/CNG, unverified
+and temporarily closed places are never chosen.
+
+## Cost
+
+About 7 station searches per 100 miles. In December 2026 Google gave 1,000 of
+these a month free, then charged $40 per 1,000, so a 1,000-mile trip used about 75
+searches, or $3 once past the free amount. Route requests are cheaper and have
+their own free 10,000. Check
+[current prices](https://developers.google.com/maps/billing-and-pricing/pricing).
+
+## Limits
+
+- Plans assume a full tank at the start.
+- Station data can be wrong or out of date. Call ahead before relying on a remote
+  stop, and carry spare fuel where a miss would strand you.
+- Many stations have no premium data. "Not listed" doesn't mean it isn't sold.
+- Google only knows holiday hours for the next 7 days.
+- Arrival times assume 65 mph and 18 minutes per stop, with no meals, in the
+  starting point's time zone.
+- Google returns only a sample of stations for each search. The tool uses short
+  searches and searches long gaps again, but could still miss one.
+- **No GPX export.** Google's terms don't allow exporting its station details or
+  using them with a non-Google map. Use the Google Maps link instead. For the same
+  reason, plans aren't saved to disk.
+
+This tool uses Google Maps features. Your use of them is subject to the
+[Google Maps End User Additional Terms](https://maps.google.com/help/terms_maps/)
+and the [Google Privacy Policy](https://policies.google.com/privacy). The places
+you enter are sent to Google. Not affiliated with Google.
+
+## Roadmap
+
+1. **Local web page:** enter a trip and see stops, legs and dry stretches on a
+   to-scale strip.
+2. **Swap a stop:** click another station and see the legs update.
+3. **Map view:** the same plan on a Google map.
+4. **Multi-day trips:** plan each day around overnight stops.
+5. **Better arrival times:** meal stops and time zones.
+
+Maybe later: GPX export using OpenStreetMap stations.
+
+## Test
+
+    python3 -m unittest discover tests
+
+## License
+
+[MIT](LICENSE)

@@ -1,0 +1,342 @@
+import io
+import json
+import os
+import sys
+import unittest
+import urllib.parse
+from datetime import date, datetime, time
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import fuel
+
+MILE = 1 / (fuel.math.radians(1) * fuel.EARTH_MILES)  # one mile in degrees of latitude
+
+
+def north(miles, step=1):
+    return [(35 + m * MILE, -120.0) for m in range(0, miles + 1, step)]
+
+
+def place(pid, mile, off=0, **extra):
+    lat = 35 + mile * MILE
+    lng = -120 + off * MILE / fuel.math.cos(fuel.math.radians(lat))
+    return {"id": pid, "userRatingCount": 50, "displayName": {"text": pid}, "location": {"latitude": lat, "longitude": lng}, **extra}
+
+
+class FakeGoogle(fuel.Google):
+    """Answers from a list of places: paged, and only a sample of a busy piece."""
+
+    SAMPLE = 30
+
+    def __init__(self, places, max_requests=60):
+        super().__init__("fake", max_requests)
+        self.places = places
+
+    def leg_miles(self, start, end, via=()):
+        def mile(point):
+            if "address" in point:
+                return float(point["address"])
+            return next((p["location"]["latitude"] - 35) / MILE for p in self.places
+                        if p["id"] == point["placeId"])
+        self.legs_checked = getattr(self, "legs_checked", 0) + 1
+        return mile(end) - mile(start) + getattr(self, "extra", {}).get(end.get("placeId"), 0)
+
+    def post(self, url, body, fields):
+        line = fuel.decode(body["searchAlongRouteParameters"]["polyline"]["encodedPolyline"])
+        low, high = min(p[0] for p in line), max(p[0] for p in line)
+        hits = [p for p in self.places
+                if low - 1e-4 <= p["location"]["latitude"] <= high + 1e-4][:self.SAMPLE]
+        at = int(body.get("pageToken", 0))
+        page = {"places": hits[at:at + 20]}
+        if at + 20 < len(hits):
+            page["nextPageToken"] = str(at + 20)
+        return page
+
+
+class Tests(unittest.TestCase):
+    def test_polyline_matches_googles_published_example(self):
+        text = "_p~iF~ps|U_ulLnnqC_mqNvxq`@"
+        points = [(38.5, -120.2), (40.7, -120.95), (43.252, -126.453)]
+        self.assertEqual(fuel.decode(text), points)
+        self.assertEqual(fuel.encode(points), text)
+
+    def test_segments_cover_the_whole_route_in_short_pieces(self):
+        for miles in (150, 200, 341, 1100):
+            parts = fuel.Route(north(miles), miles).segments()
+            self.assertEqual(parts[0][0], 0)
+            self.assertAlmostEqual(parts[-1][1], miles)
+            for (_, end), (start, _) in zip(parts, parts[1:]):
+                self.assertAlmostEqual(end, start)
+            for start, end in parts:
+                self.assertTrue(15 <= end - start <= 25, (miles, end - start))
+
+    def test_mile_marker_and_distance_off_route(self):
+        [(mile, off)] = fuel.Route(north(200), 200).passes(fuel.where(place("a", 63.4, 1.5)), 2)
+        self.assertAlmostEqual(mile, 63.4, places=1)
+        self.assertAlmostEqual(off, 1.5, places=1)
+
+    def test_markers_use_googles_road_distance(self):
+        [(mile, _)] = fuel.Route(north(100), 110).passes(fuel.where(place("a", 50)), 2)
+        self.assertAlmostEqual(mile, 55, places=1)
+
+    def test_out_and_back_lists_station_both_ways(self):
+        route = fuel.Route(north(100) + north(100)[-2::-1], 200)
+        miles = [m for m, _ in route.passes(fuel.where(place("a", 30)), 2)]
+        self.assertEqual([round(m) for m in miles], [30, 170])
+
+    def test_dedupes_filters_and_finds_141_mile_gap(self):
+        places = [place("a", 20), place("b", 85), place("far", 150, 9),
+                  place("gone", 160, businessStatus="CLOSED_PERMANENTLY"), place("c", 226)]
+        route = fuel.Route(north(255), 255)
+        stations = fuel.find_stations(FakeGoogle(places), route, 2)
+        self.assertEqual([s["id"] for s in stations], ["a", "b", "c"])
+        self.assertAlmostEqual(
+            max(fuel.gaps(fuel.usable_miles(stations), 0, 255))[0], 141, places=1)
+
+    def test_gap_left_by_googles_sampling_is_searched_again(self):
+        city = [place(f"city{i}", 40.2 + i * 0.02) for i in range(40)]
+        google = FakeGoogle(city + [place("start", 38), place("hidden", 57), place("end", 66)])
+        stations = fuel.find_stations(google, fuel.Route(north(80), 80), 2)
+        self.assertIn("hidden", [s["id"] for s in stations])
+
+    def test_doubtful_places_are_listed_but_dont_close_a_gap(self):
+        places = [place("a", 10), place("Pacific Pride", 50),
+                  place("shut", 60, businessStatus="CLOSED_TEMPORARILY"),
+                  place("county yard", 70, userRatingCount=2), place("b", 100)]
+        stations = fuel.find_stations(FakeGoogle(places), fuel.Route(north(100), 100), 2)
+        self.assertEqual([s["doubt"] for s in stations],
+                         ["", "cardlock/CNG", "temporarily closed", "unverified", ""])
+        self.assertAlmostEqual(
+            max(fuel.gaps(fuel.usable_miles(stations), 0, 100))[0], 90, places=1)
+
+    def test_one_listing_per_address_keeps_the_one_with_fuel_data(self):
+        premium = {"fuelOptions": {"fuelPrices": [{"type": "PREMIUM"}]}}
+        shared = {"formattedAddress": "1 Main St"}
+        merged = fuel.merge([{**place("shop", 5), **shared, "userRatingCount": 900},
+                             {**place("pump", 5), **shared, **premium}])
+        self.assertEqual([p["id"] for p in merged], ["pump"])
+        self.assertEqual(len(fuel.merge([{**place("x", 5), "formattedAddress": "Weed, CA"},
+                                         {**place("y", 6), "formattedAddress": "Weed, CA"}])), 2)
+
+    def test_request_limit_stops_the_run(self):
+        with self.assertRaises(fuel.FuelError):
+            fuel.find_stations(FakeGoogle([], 2), fuel.Route(north(400), 400), 2)
+
+    def test_missing_data_is_unknown_not_no(self):
+        prices = lambda *types: {"fuelOptions": {"fuelPrices": [{"type": t} for t in types]}}
+        self.assertEqual(fuel.premium({}), "unknown")
+        self.assertEqual(fuel.premium(prices("DIESEL")), "unknown")
+        self.assertEqual(fuel.premium(prices("REGULAR_UNLEADED")), "not listed")
+        self.assertEqual(fuel.premium(prices("REGULAR_UNLEADED", "PREMIUM")), "yes")
+        self.assertIsNone(fuel.open_24h({}))
+        always = {"regularOpeningHours": {"periods": [{"open": {"day": 0, "hour": 0}}]}}
+        self.assertTrue(fuel.open_24h(always))
+
+
+GOOD = {"rating": 4.5, "userRatingCount": 500,
+        "fuelOptions": {"fuelPrices": [{"type": "PREMIUM"}]},
+        "regularOpeningHours": {"periods": [{"open": {"day": 0, "hour": 0}}]}}
+
+
+def weekly(days, opens, closes):
+    return {"regularOpeningHours": {"periods": [
+        {"open": {"day": d, "hour": opens}, "close": {"day": d, "hour": closes}}
+        for d in days]}}
+
+
+class PlanTests(unittest.TestCase):
+    def plan(self, places, miles, extra=None, **rules):
+        google = FakeGoogle(places)
+        google.extra = extra or {}
+        route = fuel.Route(north(miles), miles)
+        stations = fuel.find_stations(google, route, 2)
+        rules = fuel.Rules(**rules)
+        stops, legs = fuel.plan(google, "0", str(miles), route, stations, rules)
+        notes = fuel.flags(stops, legs, fuel.stretches(stations, route, rules), route, rules)
+        return [s["id"] for s in stops], legs, notes
+
+    def every(self, step, miles, **changes):
+        return [place(f"s{m}", m, **{**GOOD, **changes}) for m in range(step, miles, step)]
+
+    def test_fewest_stops_and_no_leg_over_the_limit(self):
+        stops, legs, _ = self.plan(self.every(10, 400), 400)
+        self.assertEqual(len(stops), 3)
+        self.assertLessEqual(max(legs), 115)
+        self.assertEqual(self.plan(self.every(10, 100), 100)[0], [])
+
+    def test_matches_brute_force(self):
+        from itertools import combinations
+        places = [place(f"p{m}", m, **{**GOOD, "rating": 3 + m % 19 / 10})
+                  for m in (31, 58, 77, 95, 112, 140, 171, 188, 203, 230, 251)]
+        rules, miles = fuel.Rules(), 300
+        stations = fuel.build(places, fuel.Route(north(miles), miles), 2)
+
+        def score(pick):
+            marks = [0, *(stations[i]["mile"] for i in pick), miles]
+            legs = [b - a for a, b in zip(marks, marks[1:])]
+            return (round(sum(max(0, leg - 115) for leg in legs), 3), 0, len(pick),
+                    sum(fuel.station_cost(stations[i]) for i in pick)
+                    + sum(rules.leg_cost(leg, n == len(pick)) for n, leg in enumerate(legs)))
+        best = min(score(c) for n in range(6) for c in combinations(range(len(stations)), n))
+        got = score(fuel.choose(stations, miles, rules, {}))
+        self.assertEqual(got[:3], best[:3])
+        self.assertAlmostEqual(got[3], best[3])
+
+    def test_prefers_the_better_station_at_the_same_exit(self):
+        places = [place("poor", 99, **{**GOOD, "rating": 3.1}), place("good", 98, **GOOD),
+                  place("new", 100, **{**GOOD, "userRatingCount": 12})]
+        self.assertEqual(self.plan(places, 180)[0], ["good"])
+
+    def test_replans_when_google_says_a_leg_is_too_long(self):
+        places = [place("a", 104, **GOOD), place("b", 100, **{**GOOD, "rating": 3.6})]
+        self.assertEqual(self.plan(places, 204)[0], ["a"])
+        stops, legs, _ = self.plan(places, 204, extra={"a": 37})
+        self.assertEqual(stops, ["b"])
+        self.assertLessEqual(max(legs), 115)
+
+    def test_141_mile_gap_is_reported_not_hidden(self):
+        places = [place("a", 50, **GOOD), place("b", 85, **GOOD), place("c", 226, **GOOD)]
+        stops, legs, notes = self.plan(places, 255)
+        self.assertEqual(stops, ["b", "c"])
+        self.assertAlmostEqual(legs[1], 141, places=1)
+        self.assertIn("MUST TOP OFF: 141 dry miles ahead", notes[0])
+        self.assertIn("OVER 115 MILES", notes[1])
+
+    def test_thin_and_premium_flags(self):
+        places = [place("a", 100, **{**GOOD, "fuelOptions": {
+            "fuelPrices": [{"type": "REGULAR_UNLEADED"}]}}), place("b", 135, **GOOD)]
+        notes = self.plan(places, 180)[2][0]
+        self.assertIn("thin: 45 miles without gas ahead", notes)
+        self.assertIn("premium not listed", notes)
+
+    def test_avoids_a_station_closed_on_the_travel_day(self):
+        sunday, monday = date(2027, 6, 6), date(2027, 6, 7)
+        places = [place("weekdays", 100, **{**GOOD, **weekly(range(1, 6), 6, 20)}),
+                  place("always", 90, **{**GOOD, "rating": 3.6})]
+        self.assertEqual(self.plan(places, 180, day=monday)[0], ["weekdays"])
+        self.assertEqual(self.plan(places, 180, day=sunday)[0], ["always"])
+        stops, _, notes = self.plan(places[:1], 180, day=sunday)
+        self.assertEqual(stops, ["weekdays"])
+        self.assertIn("CLOSED THAT DAY", notes[0])
+
+    def test_early_departure_avoids_a_station_not_open_yet(self):
+        places = [place("opens8", 100, **{**GOOD, **weekly(range(7), 8, 20)}),
+                  place("always", 90, **{**GOOD, "rating": 3.6})]
+        day = date(2027, 6, 7)
+        self.assertEqual(self.plan(places, 180, day=day, depart=time(4))[0], ["always"])
+        self.assertEqual(self.plan(places, 180, day=day, depart=time(9))[0], ["opens8"])
+
+    def test_hours(self):
+        late = {"regularOpeningHours": {"periods": [
+            {"open": {"day": 6, "hour": 6}, "close": {"day": 0, "hour": 1}}]}}
+        sat, sun = date(2027, 6, 5), date(2027, 6, 6)
+        self.assertFalse(fuel.closed(late, sat, datetime(2027, 6, 5, 23, 30)))
+        self.assertTrue(fuel.closed(late, sun, datetime(2027, 6, 6, 2)))
+        self.assertTrue(fuel.closed(late, sun))
+        self.assertIsNone(fuel.closed({}, sun))
+
+    def test_holiday_hours_beat_regular_hours_within_a_week(self):
+        def on(d, hour, **more):
+            return {"day": 0, "hour": hour, "minute": more.pop("minute", 0),
+                    "date": {"year": 2026, "month": 12, "day": d}, **more}
+        shop = {**weekly(range(7), 6, 22), "currentOpeningHours": {"periods": [
+            {"open": on(24, 6), "close": on(24, 18)}, {"open": on(26, 6), "close": on(26, 22)}]}}
+        today = date(2026, 12, 24)
+        self.assertTrue(fuel.closed(shop, date(2026, 12, 25), today=today))
+        self.assertFalse(fuel.closed(shop, date(2026, 12, 26), today=today))
+        self.assertFalse(fuel.closed(shop, date(2027, 1, 8), today=today))
+        always = {**GOOD, "currentOpeningHours": {"periods": [
+            {"open": on(24, 0, truncated=True),
+             "close": on(30, 23, minute=59, truncated=True)}]}}
+        self.assertFalse(fuel.closed(always, date(2026, 12, 30),
+                                     datetime(2026, 12, 30, 23, 30), today))
+
+
+class LinkTests(unittest.TestCase):
+    def stops(self, count, address="{} Main St, Town, CA 90000, USA"):
+        return [{"mile": n * 10, "address": address.format(n), "id": f"id{n}"}
+                for n in range(1, count + 1)]
+
+    def read(self, link):
+        return dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(link).query))
+
+    def test_one_link_with_addresses_and_ids_in_order(self):
+        [link] = fuel.map_links("A & B", "Z", fuel.Route(north(50), 50), self.stops(2))
+        query = self.read(link)
+        self.assertEqual((query["origin"], query["destination"]), ("A & B", "Z"))
+        self.assertEqual(query["waypoints"], "1 Main St, Town, CA 90000, USA|"
+                                             "2 Main St, Town, CA 90000, USA")
+        self.assertEqual(query["waypoint_place_ids"], "id1|id2")
+
+    def test_long_trips_split_and_join_up(self):
+        for address in ("{} Main St", "{} " + "Long Road Name " * 12):
+            links = fuel.map_links("A", "Z", fuel.Route(north(300), 300),
+                                   self.stops(25, address))
+            parts = [self.read(link) for link in links]
+            self.assertGreater(len(parts), 2)
+            self.assertEqual((parts[0]["origin"], parts[-1]["destination"]), ("A", "Z"))
+            for a, b in zip(parts, parts[1:]):
+                self.assertEqual(a["destination_place_id"], b["origin_place_id"])
+            for link, part in zip(links, parts):
+                self.assertLessEqual(len(link), 2048)
+                self.assertLessEqual(len(part.get("waypoints", "").split("|")), 9)
+
+    def test_via_places_keep_their_order(self):
+        route = fuel.Route(north(50), 50)
+        route.via.append((15, {"address": "Via Town"}))
+        query = self.read(fuel.map_links("A", "Z", route, self.stops(2, "s{}"))[0])
+        self.assertEqual(query["waypoints"], "s1|Via Town|s2")
+        self.assertNotIn("waypoint_place_ids", query)
+
+
+class McpTests(unittest.TestCase):
+    def talk(self, *messages, places=()):
+        class Trip(FakeGoogle):
+            def route(self, origin, destination, via=()):
+                return fuel.Route(north(200), 200)
+        out = io.StringIO()
+        server = fuel.Server(lambda limit: Trip(list(places), limit))
+        server.serve([m if isinstance(m, str) else json.dumps(m) for m in messages], out)
+        self.server = server
+        return [json.loads(line) for line in out.getvalue().splitlines()]
+
+    def ask(self, **arguments):
+        return {"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                "params": {"name": "plan_fuel_stops", "arguments": arguments}}
+
+    def test_handshake(self):
+        first, listing, ping, unknown, bad = self.talk(
+            {"jsonrpc": "2.0", "id": 0, "method": "initialize",
+             "params": {"protocolVersion": "2025-06-18"}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+            {"jsonrpc": "2.0", "id": 2, "method": "ping"},
+            {"jsonrpc": "2.0", "id": 3, "method": "server/discover"}, "{oops")
+        self.assertEqual(first["result"]["protocolVersion"], "2025-06-18")
+        self.assertEqual(listing["result"]["tools"][0]["name"], "plan_fuel_stops")
+        self.assertEqual(ping["result"], {})
+        self.assertEqual(unknown["error"]["code"], -32601)
+        self.assertEqual(bad["error"]["code"], -32700)
+
+    def test_plan_call(self):
+        [reply] = self.talk(self.ask(origin="0", destination="200", date="2027-06-05",
+                                     depart="06:00"), places=[place("Good Gas", 100, **GOOD)])
+        self.assertFalse(reply["result"]["isError"])
+        text = reply["result"]["content"][0]["text"]
+        self.assertIn("Good Gas", text)
+        self.assertIn("https://www.google.com/maps/dir/?api=1", text)
+        self.assertLess(self.server.left, fuel.MCP_SEARCH_LIMIT)
+
+    def test_unsafe_plan_says_so(self):
+        [reply] = self.talk(self.ask(origin="0", destination="200"))
+        self.assertIn("NOT SAFE AS PLANNED", reply["result"]["content"][0]["text"])
+
+    def test_bad_arguments_are_tool_errors(self):
+        for bad in ({"origin": "0"}, {"origin": "0", "destination": "200", "date": "June"},
+                    {"origin": "0", "destination": "200", "depart": "06:00"},
+                    {"origin": "0", "destination": "200", "max_leg": 50}):
+            [reply] = self.talk(self.ask(**bad))
+            self.assertTrue(reply["result"]["isError"], bad)
+
+
+if __name__ == "__main__":
+    unittest.main()
