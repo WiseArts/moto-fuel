@@ -1,12 +1,23 @@
 # moto-fuel
 
-Fuel stops for motorcycle trips, planned from real stations and Google's driving
-distances instead of guesses.
+If you're like me and don't like "winging it" too much on long-distance motorcycle
+adventures, you've probably spent a lot of time in your favorite map or motorcycle
+app, or even tried to plan a trip with your favorite AI model.
 
-An AI trip planner once told me a leg was about 100 miles. It had worked that out
-from freeway exit numbers. Google Maps said 141, which is past what my bike can
-do on a tank. This tool exists so that can't happen quietly: it measures every
-leg, and if no station can keep a leg under your limit, it says so.
+Every attempt I made ran into trouble. One AI told me a leg was about 100 miles.
+Google Maps said 141, which is farther than I can go on a tank. So I made some better
+rules, and turned them into a handy app that's always ready for me and my moto
+friends to use!
+
+Put in the details that matter for your ride:
+
+- start and end points
+- travel day and time
+- your ideal miles per leg, plus a min and max
+
+It pulls in Google Maps data, checks the gas stations and distances along the way, and
+picks fuel stops that fit your ride. If a stretch is too long for your tank, you'll know
+before you leave.
 
 Plain Python 3.9+, no dependencies. Works as a page in your browser, from the
 command line, or as an MCP tool for AI apps.
@@ -126,6 +137,8 @@ you enter are sent to Google. Not affiliated with Google.
    replanned around your picks.
 6. **Map view:** the same plan on a Google map.
 7. **Better arrival times:** time zones.
+8. **Easier sharing:** a simpler way for friends to use it, without the terminal or a
+   Google key of their own.
 
 Maybe later: GPX export using OpenStreetMap stations.
 
