@@ -127,11 +127,21 @@ th, td { text-align: left; padding: 6px 12px 6px 0; border-bottom: 1px solid var
     <label>Lunch at<input name="lunch" type="time"></label>
   </div>
   <div class="w6 three">
-    <label>Min leg (mi)<input name="min_leg" type="number" min="1" value="70" required></label>
-    <label>Target (mi)<input name="target_leg" type="number" min="1" value="100" required></label>
-    <label>Limit (mi)<input name="max_leg" type="number" min="1" value="115" required></label>
+    <label>Min leg (<span class="u">mi</span>)<input name="min_leg" type="number" min="1" value="70" required></label>
+    <label>Target (<span class="u">mi</span>)<input name="target_leg" type="number" min="1" value="100" required></label>
+    <label>Limit (<span class="u">mi</span>)<input name="max_leg" type="number" min="1" value="115" required></label>
   </div>
-  <label class="w12">Miles per day (optional: splits a long trip and suggests hotels)<input name="miles_per_day" type="number" min="150" placeholder="400" style="max-width: 180px"></label>
+  <div class="w6 three when">
+    <label>Fuel your bike needs<select name="fuel">
+      <optgroup label="US and Canada"><option value="regular">Regular</option><option value="midgrade">Midgrade</option><option value="premium" selected>Premium</option></optgroup>
+      <optgroup label="Elsewhere (octane)"><option>91</option><option>95</option><option value="95 E10">95, E10 is fine</option><option>98</option></optgroup>
+      <option value="any">Any</option></select></label>
+    <label>Distances in<select name="units"><option value="mi">Miles</option><option value="km">Kilometers</option></select></label>
+  </div>
+  <div class="w6 three when">
+    <label>Average speed (<span id="pace">mph</span>)<input name="speed" type="number" min="10" max="200" value="65" required></label>
+    <label>Distance per day, for overnights (<span class="u">mi</span>)<input name="distance_per_day" type="number" min="150" placeholder="one day"></label>
+  </div>
   <div class="go"><button>Plan fuel stops</button><span id="status" role="status"></span><span id="used"></span></div>
 </form>
 <div id="result"></div>
@@ -157,6 +167,23 @@ function say(text, error) {
   status.textContent = text;
   status.className = error ? "error" : "";
 }
+
+// The usual values in each unit; anything else the rider typed is converted.
+const usual = {mi: {min_leg: 70, target_leg: 100, max_leg: 115, speed: 65}, km: {min_leg: 110, target_leg: 160, max_leg: 185, speed: 100}};
+let shown = "mi";
+function setUnits(now) {
+  if (now === shown) return;
+  for (const name of ["min_leg", "target_leg", "max_leg", "speed", "distance_per_day"]) {
+    const field = form.elements[name];
+    if (field.value && Number(field.value) === usual[shown][name]) field.value = usual[now][name];
+    else if (field.value) field.value = Math.round(field.value * (now === "km" ? 1.609344 : 1 / 1.609344));
+  }
+  form.elements.distance_per_day.min = now === "km" ? 240 : 150;
+  form.querySelectorAll(".u").forEach(node => node.textContent = now);
+  document.getElementById("pace").textContent = now === "km" ? "km/h" : "mph";
+  form.elements.units.value = shown = now;
+}
+form.elements.units.addEventListener("change", event => setUnits(event.target.value));
 
 function showUsed(usage) {
   document.getElementById("used").textContent =
@@ -237,7 +264,8 @@ async function runPlan(refresh, show) {
   button.disabled = false;
 }
 
-function strip(plan, limit) {
+function strip(plan, trip) {
+  const unit = trip.unit, limit = trip.limit, miles = plan.miles / unit.mile;
   const at = mile => `${100 * mile / plan.miles}%`;
   const place = (node, mile, end) => {
     node.style.left = at(mile);
@@ -246,19 +274,19 @@ function strip(plan, limit) {
   };
   const box = make("div", "strip"), marks = [0, ...plan.stops.map(s => s.mile), plan.miles];
   // Wide screens fit 1,000 miles; phones scroll, so labels clear the stop circles.
-  box.style.minWidth = `${plan.miles * (matchMedia("(max-width: 700px)").matches ? 2 : 0.95)}px`;
+  box.style.minWidth = `${miles * (matchMedia("(max-width: 700px)").matches ? 2 : 0.95)}px`;
   box.append(make("div", "road"));
   // The hop from the evening fill-up to bed is too short to label.
   const drawn = plan.overnight && plan.stops.length ? plan.legs.slice(0, -1) : plan.legs;
   drawn.forEach((leg, i) => box.append(place(
-    make("div", leg + (i ? 0 : plan.used) > limit ? "leg over" : "leg", `${round(leg)} mi`), marks[i], marks[i + 1])));
+    make("div", leg + (i ? 0 : plan.used) > limit ? "leg over" : "leg", `${round(leg)} ${unit.short}`), marks[i], marks[i + 1])));
   for (const s of plan.stretches) {
     const kind = s.dry ? "dry" : "thin";
     box.append(place(make("div", `gap ${kind}`, `${round(s.miles)} ${kind}`), s.from, s.to));
   }
   for (const s of plan.stations) {
     const tick = place(make("div", "tick"), s.mile);
-    tick.dataset.about = `Mile ${round(s.mile)}: ${s.name}, ${s.address}. ${stars(s)}, ${hours(s)}, premium ${s.premium}.`;
+    tick.dataset.about = `${unit.mile === 1 ? "Mile" : "Km"} ${round(s.mile)}: ${s.name}, ${s.address}. ${stars(s)}, ${hours(s)}${trip.fuel === "any" ? "" : `, ${trip.fuel}: ${s.fuel}`}.`;
     box.append(tick);
   }
   plan.stops.forEach((s, i) => box.append(place(make("div", "stop", String(i + 1)), s.mile)));
@@ -271,12 +299,13 @@ function strip(plan, limit) {
   return box;
 }
 
-function lunchFacts(c) {
-  return [stars(c), c.kind, c.stop ? `${c.fuel_miles.toFixed(1)} mi from fuel stop ${c.stop}`
-    : `mile ${round(c.mile)}, ${c.off_route.toFixed(1)} mi off route`,
+function lunchFacts(c, unit) {
+  return [stars(c), c.kind, c.stop ? `${c.fuel_miles.toFixed(1)} ${unit} from fuel stop ${c.stop}`
+    : `${unit} ${round(c.mile)}, ${c.off_route.toFixed(1)} ${unit} off route`,
     c.hours_known ? "" : "hours unknown"].filter(Boolean).join(", ");
 }
 
+let unitName = "mi";   // for the plan being drawn
 function row(n, leg, name, address, facts, flags, arrive) {
   const what = make("div", "what", make("b", "", name));
   if (address) what.append(make("div", "", address));
@@ -284,16 +313,16 @@ function row(n, leg, name, address, facts, flags, arrive) {
   const bad = flags.filter(serious), mild = flags.filter(f => !serious(f));
   if (bad.length) what.append(make("div", "flags bad", bad.join(", ")));
   if (mild.length) what.append(make("div", "flags", mild.join(", ")));
-  return make("li", "", make("span", "n", n), make("span", "mi", leg === null ? "" : `${round(leg)} mi`), what,
+  return make("li", "", make("span", "n", n), make("span", "mi", leg === null ? "" : `${round(leg)} ${unitName}`), what,
     make("span", "", arrive || ""));
 }
 
-function hotelFacts(h) {
-  const dinner = h.dinner ? `Dinner ${h.dinner.miles.toFixed(1)} mi away: ${h.dinner.name}, ${h.dinner.rating} stars`
+function hotelFacts(h, unit) {
+  const dinner = h.dinner ? `Dinner ${h.dinner.miles.toFixed(1)} ${unit} away: ${h.dinner.name}, ${h.dinner.rating} stars`
     + (h.dinner.hours_known ? "" : " (check hours)")
     + (h.dinners ? `. ${h.dinners} good place${h.dinners === 1 ? "" : "s"} to eat within walking distance` : "")
     : "No good sit-down dinner found nearby";
-  return `${stars(h)}, gas ${h.fuel_miles.toFixed(1)} mi away. ${dinner}.`;
+  return `${stars(h)}, gas ${h.fuel_miles.toFixed(1)} ${unit} away. ${dinner}.`;
 }
 
 function contact(h, item) {
@@ -314,18 +343,19 @@ function others(title, choices, facts, label, pick) {
     const use = make("button", "", label);
     use.type = "button";
     use.addEventListener("click", () => pick(i + 1));
-    const item = row("", c.miles || null, c.name, c.address, facts(c), [], use);
+    const item = row("", c.miles || null, c.name, c.address, facts(c, unitName), [], use);
     item.className = "choice";
     return c.phone === undefined ? item : contact(c, item);
   }))];
 }
 
 function draw(plan) {
+  unitName = plan.unit.short;
   const all = plan.days.flatMap(d => d.legs).reduce((a, b) => a + b, 0);
   if (plan.days.length > 1) result.append(make("h2", "",
-    `${round(all)} miles in ${plan.days.length} days`));
+    `${round(all)} ${plan.unit.word} in ${plan.days.length} days`));
   if (!plan.safe) result.append(make("p", "unsafe",
-    `Not safe as planned: a leg is over ${plan.limit} miles and no usable station can split it. Change the route or carry fuel.`));
+    `Not safe as planned: a leg is over ${round(plan.limit)} ${plan.unit.word} and no usable station can split it. Change the route or carry fuel.`));
   plan.days.forEach((day, number) => result.append(drawDay(day, number, plan)));
 
   const links = make("div", "links"), refresh = make("button", "", "Refresh stations and hotels");
@@ -336,9 +366,9 @@ function draw(plan) {
   const extras = plan.days.flatMap(d => d.extras), lunch = extras.some(e => e.lunch), own = extras.some(e => !e.lunch && e.minutes);
   const allowed = [lunch ? "50 minutes for lunch" : "", own ? "the time at your own stops" : ""].filter(Boolean).join(" and ");
   result.append(links, make("p", "note", "Assumes a full tank at the start. "
-    + (plan.days.length > 1 ? "Miles from the evening fill-up to bed count toward the next morning's first leg. " : "")
+    + (plan.days.length > 1 ? "The distance from the evening fill-up to bed counts toward the next morning's first leg. " : "")
     + (plan.days.some(d => d.hotels.length) ? "Hotels are a shortlist: check rooms, prices and recent reviews before booking. Distances to gas and dinner are straight lines. " : "")
-    + "Leg miles are Google's driving distances. "
+    + "Legs are Google's driving distances. "
     + (plan.hours_checked ? "" : "Opening hours weren't checked: pick a travel day to check them. ")
     + (allowed ? `Arrival times allow ${allowed}, but not time zone changes. ` : "Arrival times leave out meals and time zone changes. ")
     + "Data: Google Maps"));
@@ -348,12 +378,12 @@ function drawDay(plan, number, trip) {
   const total = plan.legs.reduce((a, b) => a + b, 0), count = plan.stops.length;
   const section = make("section", "day", make("div", "sign", make("div", "",
     make("strong", "", trip.days.length > 1 ? `${plan.day}: ${plan.title}` : plan.title),
-    make("span", "", `${round(total)} miles`),
+    make("span", "", `${round(total)} ${trip.unit.word}`),
     make("span", "", `${count} fuel stop${count === 1 ? "" : "s"}`),
-    make("span", "", `Longest leg ${round(Math.max(...plan.legs))} mi`))));
+    make("span", "", `Longest leg ${round(Math.max(...plan.legs))} ${unitName}`))));
 
   const near = make("p", "near", "Each small tick is another usable station. Point at or tap one to see it.");
-  const road = strip(plan, trip.limit);
+  const road = strip(plan, trip);
   road.addEventListener("pointerover", e => { if (e.target.dataset.about) near.textContent = e.target.dataset.about; });
   const scroll = make("div", "scroll", road);
   scroll.tabIndex = 0;
@@ -362,12 +392,12 @@ function drawDay(plan, number, trip) {
   section.append(scroll, near);
 
   const meal = plan.lunch.choices.find(c => c.chosen), hotel = plan.hotels.find(h => h.chosen);
-  const end = hotel ? contact(hotel, row("", plan.legs[count], `Hotel: ${hotel.name}`, hotel.address, hotelFacts(hotel), plan.end.flags, plan.end.arrive))
+  const end = hotel ? contact(hotel, row("", plan.legs[count], `Hotel: ${hotel.name}`, hotel.address, hotelFacts(hotel, unitName), plan.end.flags, plan.end.arrive))
     : row("", plan.legs[count], plan.overnight ? `Overnight: ${plan.end_name}` : plan.end_name, "", "", plan.end.flags, plan.end.arrive);
   const rows = [];
   for (let i = 0; i <= count; i++) {
     for (const e of plan.extras.filter(e => e.after === i)) rows.push(e.lunch
-      ? row("", null, `Lunch: ${e.place}`, meal.address, lunchFacts(meal), [], e.arrive)
+      ? row("", null, `Lunch: ${e.place}`, meal.address, lunchFacts(meal, unitName), [], e.arrive)
       : row("", null, e.place, "", e.minutes ? `Your stop, ${e.minutes} minutes` : "Passing through", [], e.arrive));
     if (i === count) break;
     const s = plan.stops[i];
@@ -389,11 +419,11 @@ function drawDay(plan, number, trip) {
   section.append(links);
 
   const body = make("tbody", "", ...plan.stations.map(s => make("tr", "", ...[round(s.mile),
-    `${s.name}, ${s.address}`, stars(s), hours(s), s.premium].map(v => make("td", "", v)))));
+    `${s.name}, ${s.address}`, stars(s), hours(s), s.fuel].map(v => make("td", "", v)))));
   section.append(
     make("details", "", make("summary", "", `All ${plan.stations.length} usable stations`),
       make("div", "tablewrap", make("table", "", make("thead", "", make("tr", "",
-        ...["Mile", "Station", "Rating", "Hours", "Premium"].map(h => make("th", "", h)))), body))));
+        ...[trip.unit.mile === 1 ? "Mile" : "Km", "Station", "Rating", "Hours", `Fuel: ${trip.fuel}`].map(h => make("th", "", h)))), body))));
   return section;
 }
 </script>

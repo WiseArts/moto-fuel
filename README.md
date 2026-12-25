@@ -13,7 +13,8 @@ Put in the details that matter for your ride:
 
 - start and end points
 - travel day and time
-- your ideal miles per leg, plus a min and max
+- your ideal distance per leg, plus a min and max, in miles or kilometers
+- the fuel your bike needs
 - when you'd like to stop for lunch, if you want one planned
 - how far you like to ride in a day, for trips with overnight stops
 - your own stops and places to stay, like a friend's house or a rental
@@ -66,23 +67,28 @@ it stops making searches after 300 until you restart it.
     python3 fuel.py "Fallon, NV" "Delta, UT"
     python3 fuel.py "Fallon, NV" "Delta, UT" --date 2027-06-05 --depart 06:00
     python3 fuel.py "Fallon, NV" "Delta, UT" --via "Eureka, NV"
-    python3 fuel.py "Fallon, NV" "Denver, CO" --day-miles 400
+    python3 fuel.py "Fallon, NV" "Denver, CO" --per-day 400
     python3 fuel.py "Fallon, NV" "Denver, CO" --stop 45 "Ely, NV" --sleep "Moab, UT"
+    python3 fuel.py "Munich" "Füssen" --units km --fuel 95 --legs 80 120 150
     python3 fuel.py "Fallon, NV" "Delta, UT" --all   # every station
 
-- `--legs MIN TARGET MAX`: leg lengths in miles (default 70 100 115). **Set MAX for
+- `--legs MIN TARGET MAX`: leg lengths (default 70 100 115 miles, or 110 160 185 km). **Set MAX for
   your own bike**, below its real range.
+- `--fuel`: the lowest grade your bike needs: `regular`, `midgrade`, `premium` (the
+  default), `91`, `95`, `"95 E10"`, `98` or `any`. Better grades count too.
+- `--units km`: every distance and speed, typed and shown, is in kilometers.
+- `--speed`: your average moving speed (default 65 mph or 100 km/h).
 - `--date`: avoids stations closed that day. `--depart` checks them at your arrival
   time and an hour after.
 - `--lunch 12:00`: finds a sit-down lunch near where you'll be (needs `--date` and
   `--depart`). `--lunch-pick 2` plans around the second choice instead.
-- `--day-miles 400`: splits the trip into days of about that length and suggests hotels.
+- `--per-day 400`: splits the trip into days of about that length and suggests hotels.
   `--hotel-pick 1,2` uses the second choice on the second night. `--lunch-pick` takes a
   list too, one number per day.
 - `--via PLACE` passes through a place, `--stop MINUTES PLACE` spends time there, and
   `--sleep PLACE` ends the day there. List them in the order you'll reach them, up to 10
   in all.
-- `--max-off`: how far from the route to look, in miles (default 2).
+- `--max-off`: how far from the route to look (default 2 miles, or about 3 km).
 - `--max-requests`: stops a run before it makes more searches than this
   (default 200).
 - `--inspect`: prints one raw station, to see what Google returns.
@@ -102,13 +108,32 @@ Other apps take the same command in their MCP settings. A server run stops after
 
 In this order: never go over MAX if stations allow it, avoid stations closed on
 the day, make the fewest stops, then pick the best stations (24 hours, travel
-centers, 4.2+ stars with enough reviews, premium, close to the exit). It checks
+centers, 4.2+ stars with enough reviews, your fuel grade, close to the exit). It checks
 every chosen leg against Google's driving distance and chooses again if one is
 over MAX.
 
 Flags: MUST TOP OFF (50+ miles without gas ahead), thin (25+), closed, long leg,
-premium unknown or not listed, low rating, few reviews. Cardlock/CNG, unverified
+fuel grade unknown or not listed, low rating, few reviews. Cardlock/CNG, unverified
 and temporarily closed places are never chosen.
+
+### Outside the US
+
+Google's data varies by country. I tried one or two routes in each of these in
+December 2026, so treat this as a first look:
+
+| Country | What Google had |
+|---|---|
+| Canada, UK, Germany, Spain | Fuel prices and grades for most stations |
+| Australia | Prices for about 4 in 10 stations on a remote route |
+| Mexico, Japan | No fuel grades, so every station says "unknown" |
+
+Where a country has no prices, a station with under 10 reviews counts only if it has
+posted hours, and is flagged "few reviews". Elsewhere it needs 10 reviews or a gasoline
+price. Places listing only LPG or CNG never count.
+
+Pump numbers differ too: US and Canadian 91 is about the same as 95 elsewhere. The
+number choices use the numbers outside North America. `95` means without E10; pick
+`"95 E10"` if your bike can take it. Check your owner's manual.
 
 ### Lunch
 
@@ -121,7 +146,7 @@ toward your leg limit.
 
 ### Overnight stops
 
-Set your miles per day and the trip is split into days, each ending at a hotel. A last
+Set your distance per day and the trip is split into days, each ending at a hotel. A last
 day can run 10% long, so you don't stop just short of home. Hotels come from the last 50
 miles or so of each day's ride. They need 4+ stars, 50+ reviews and an open gas station
 within 3 miles; 4.2+ stars, 100+ reviews and dinner within half a mile rank higher. You
@@ -160,9 +185,9 @@ their own free 10,000. Check
 - Plans assume a full tank at the start.
 - Station data can be wrong or out of date. Call ahead before relying on a remote
   stop, and carry spare fuel where a miss would strand you.
-- Many stations have no premium data. "Not listed" doesn't mean it isn't sold.
+- Many stations have no fuel grade data. "Not listed" doesn't mean it isn't sold.
 - Google only knows holiday hours for the next 7 days.
-- Arrival times assume 65 mph and 18 minutes per fuel stop, in the starting point's
+- Arrival times assume your average speed and 18 minutes per fuel stop, in the starting point's
   time zone. The only extra time they allow for is a planned lunch and your own stops.
 - Every day starts at the same time. For a rest day, plan the trip in two parts.
 - Google returns only a sample of stations for each search. The tool uses short
@@ -178,16 +203,14 @@ you enter are sent to Google. Not affiliated with Google.
 
 ## Roadmap
 
-1. **Riding outside the US:** kilometers, local fuel grades, and station checks that
-   work in more countries.
-2. **Branding and design:** a name, logo and colors that fit a full trip planner, and
+1. **Branding and design:** a name, logo and colors that fit a full trip planner, and
    a more polished page.
-3. **Swap a stop:** click another station on the strip and see the legs update.
-4. **Worth a stop:** attractions and roadside oddities near the route, with fuel
+2. **Swap a stop:** click another station on the strip and see the legs update.
+3. **Worth a stop:** attractions and roadside oddities near the route, with fuel
    replanned around your picks.
-5. **Map view:** the same plan on a Google map.
-6. **Better arrival times:** time zones.
-7. **Easier sharing:** a simpler way for friends to use it, without the terminal or a
+4. **Map view:** the same plan on a Google map.
+5. **Better arrival times:** time zones.
+6. **Easier sharing:** a simpler way for friends to use it, without the terminal or a
    Google key of their own.
 
 Maybe later: GPX export using OpenStreetMap stations.

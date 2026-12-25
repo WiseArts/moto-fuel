@@ -13,7 +13,7 @@ PAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "page.html")
 MAX_BODY = 20_000
 
 
-STATION = ("mile", "name", "address", "rating", "reviews", "open_24h", "premium")
+STATION = ("mile", "name", "address", "rating", "reviews", "open_24h")
 LUNCH = ("mile", "name", "address", "rating", "reviews", "kind", "off_route",
          "hours_known", "fuel_miles")
 HOTEL = ("name", "address", "rating", "reviews", "phone", "link", "fuel_miles",
@@ -28,15 +28,30 @@ def moment(at):
     return f"{at:%a} {clock(at)}" if at else None
 
 
+DISTANCES = {"mile", "miles", "legs", "used", "fuel_miles", "off_route", "from", "to"}
+
+
+def convert(data, times, key=""):
+    """The same data with every distance in the rider's units."""
+    if isinstance(data, dict):
+        return {k: convert(v, times, k) for k, v in data.items()}
+    if isinstance(data, list):
+        return [convert(v, times, key) for v in data]
+    return data * times if key in DISTANCES and data is not None else data
+
+
 def day_data(made):
     """One day as the page draws it. 'mile' is the position on that day's route."""
+    def station(s):
+        return {**{f: s[f] for f in STATION}, "fuel": fuel.grade(s["raw"], made.rules.fuel)}
+
     meal, (day, ends) = made.rules.meal, made.title()
     return {
         "day": day, "title": ends,
         "end_name": made.stay["name"] if made.stay else made.destination,
         "overnight": bool(made.stay), "used": made.rules.used,
         "miles": made.trip.route.miles, "legs": made.legs, "safe": made.safe,
-        "stops": [{**{f: s[f] for f in STATION}, "arrive": moment(made.arrival(i)),
+        "stops": [{**station(s), "arrive": moment(made.arrival(i)),
                    "flags": made.flags[i]} for i, s in enumerate(made.stops)],
         "end": {"arrive": moment(made.arrival(len(made.stops))), "flags": made.flags[-1]},
         "lunch": {
@@ -50,8 +65,7 @@ def day_data(made):
                     "chosen": h is made.stay} for h in made.hotels],
         "stretches": [{"miles": n, "from": a, "to": b, "dry": n >= fuel.DRY_MILES}
                       for n, a, b in made.bare],
-        "stations": [{f: s[f] for f in STATION} for s in made.trip.stations
-                     if not s["doubt"]],
+        "stations": [station(s) for s in made.trip.stations if not s["doubt"]],
         "links": made.links,
     }
 
@@ -61,7 +75,10 @@ def plan_data(google, origin, destination, via, rules, trips, refresh=False):
     trip, reused = trips.load(google, origin, destination, via, refresh=refresh)
     days = fuel.plan_days(google, origin, destination, rules, trip)
     return {
-        "days": [day_data(made) for made in days], "limit": rules.high,
+        "days": [convert(day_data(made), rules.units.mile) for made in days],
+        "limit": rules.units.of(rules.high), "fuel": rules.fuel,
+        "unit": {"short": rules.units.short, "word": rules.units.word,
+                 "mile": rules.units.mile},
         "safe": all(made.safe for made in days), "hours_checked": bool(rules.day),
         "reused": reused, "loaded": clock(trip.loaded), "searches": google.searches}
 

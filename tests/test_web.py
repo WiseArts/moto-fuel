@@ -95,6 +95,16 @@ class WebTests(unittest.TestCase):
         self.assertEqual([(e["place"], e["minutes"]) for e in first["extras"]], [("50", 20)])
         self.assertEqual((second["day"], second["title"]), ("Day 2", "110 to 200"))
 
+    def test_km_and_fuel(self):
+        trip = {"origin": "0", "destination": "200", "units": "km", "fuel": "98"}
+        plan = json.loads(self.send(body=trip)[1])
+        [day] = plan["days"]
+        self.assertAlmostEqual(day["miles"], 321.9, places=1)
+        self.assertAlmostEqual(sum(day["legs"]), 321.9, places=1)
+        self.assertAlmostEqual(day["stops"][0]["mile"], 160.9, places=1)
+        self.assertAlmostEqual(plan["limit"], 185)
+        self.assertEqual((plan["unit"]["short"], day["stops"][0]["fuel"]), ("km", "not listed"))
+
     def test_errors_are_readable(self):
         status, body = self.send(body={"origin": "0"})
         self.assertEqual(status, 400)

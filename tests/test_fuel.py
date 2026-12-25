@@ -128,10 +128,57 @@ class Tests(unittest.TestCase):
 
     def test_missing_data_is_unknown_not_no(self):
         prices = lambda *types: {"fuelOptions": {"fuelPrices": [{"type": t} for t in types]}}
-        self.assertEqual(fuel.premium({}), "unknown")
-        self.assertEqual(fuel.premium(prices("DIESEL")), "unknown")
-        self.assertEqual(fuel.premium(prices("REGULAR_UNLEADED")), "not listed")
-        self.assertEqual(fuel.premium(prices("REGULAR_UNLEADED", "PREMIUM")), "yes")
+        self.assertEqual(fuel.grade({}), "unknown")
+        self.assertEqual(fuel.grade(prices("DIESEL")), "unknown")
+        self.assertEqual(fuel.grade(prices("REGULAR_UNLEADED")), "not listed")
+        self.assertEqual(fuel.grade(prices("REGULAR_UNLEADED", "PREMIUM")), "yes")
+
+    def test_fuel_grades(self):
+        def ask(wanted, *types):
+            return fuel.grade({"fuelOptions": {"fuelPrices": [{"type": t} for t in types]}}, wanted)
+        for wanted, types, answer in (
+                ("regular", ["REGULAR_UNLEADED"], "yes"), ("regular", ["PREMIUM"], "yes"),
+                ("midgrade", ["REGULAR_UNLEADED"], "not listed"), ("midgrade", ["PREMIUM"], "yes"),
+                ("premium", ["SP95"], "yes"), ("premium", ["SP91"], "not listed"),
+                ("91", ["SP91"], "yes"), ("91", ["SP91_E10"], "not listed"), ("91", ["SP98"], "yes"),
+                ("95", ["SP95_E10"], "not listed"), ("95 E10", ["SP95_E10"], "yes"),
+                ("98", ["SP95", "PREMIUM"], "not listed"), ("98", ["SP100"], "yes"),
+                ("95", ["DIESEL"], "unknown"), ("any", [], "yes")):
+            self.assertEqual(ask(wanted, *types), answer, (wanted, types))
+
+    def test_stations_without_prices(self):
+        def names(country, *extra):
+            def at(pid, mile, **more):
+                return place(pid, mile, formattedAddress=f"{pid}, Town, {country}", **more)
+            found = [at("big", 10), at("open", 30, userRatingCount=1, **GOOD_HOURS),
+                     at("bare", 50, userRatingCount=1), at("odd lpg", 70, fuelOptions={
+                         "fuelPrices": [{"type": "LPG"}]}), *(at(*e[:2], **e[2]) for e in extra)]
+            stations = fuel.build(found, fuel.Route(north(100), 100), 2)
+            return [s["id"] for s in stations if not s["doubt"]]
+        self.assertEqual(names("USA"), ["big"])
+        priced = {"fuelOptions": {"fuelPrices": [{"type": "SP95"}]}, "userRatingCount": 0}
+        self.assertEqual(names("Germany", ("new", 90, priced)), ["big", "new"])
+        # One LPG price among 12 stations isn't enough to call the country priced.
+        many = [(f"m{n}", 80 + n, {}) for n in range(8)]
+        self.assertEqual(names("Mexico", *many)[:2], ["big", "open"])
+        self.assertNotIn("bare", names("Mexico", *many))
+
+    def test_same_address_merges_only_when_close(self):
+        street = {"formattedAddress": "Hauptstr. 5, Town, Germany"}
+        road = {"formattedAddress": "Eyre Hwy, Nullarbor SA 5690, Australia"}
+        merged = fuel.merge([place("a", 5, **street), place("b", 5.02, **{**street, "userRatingCount": 90}),
+                             place("c", 20, **road), place("d", 60, **road), place("e", 60.03, **road)])
+        self.assertEqual([p["id"] for p in merged], ["b", "c", "d"])
+
+    def test_towns(self):
+        for address, town in (
+                ("1 Main St, Ely, NV 89301, USA", "Ely"),
+                ("Hauptstr. 5, 87629 Füssen, Germany", "Füssen"),
+                ("High St, Fort William PH33 6EU, UK", "Fort William"),
+                ("Eyre Hwy, Yalata SA 5690, Australia", "Yalata"),
+                ("Av. Reforma 298, Nueva Ensenada, 22840 Ensenada, B.C., Mexico", "Ensenada"),
+                ("800 Fraser Ave, Hope, BC V0X 1L0, Canada", "Hope")):
+            self.assertEqual(fuel.town_of(address), town)
         self.assertIsNone(fuel.open_24h({}))
         always = {"regularOpeningHours": {"periods": [{"open": {"day": 0, "hour": 0}}]}}
         self.assertTrue(fuel.open_24h(always))
@@ -179,7 +226,7 @@ class PlanTests(unittest.TestCase):
             marks = [0, *(stations[i]["mile"] for i in pick), miles]
             legs = [b - a for a, b in zip(marks, marks[1:])]
             return (round(sum(max(0, leg - 115) for leg in legs), 3), 0, len(pick),
-                    sum(fuel.station_cost(stations[i]) for i in pick)
+                    sum(fuel.station_cost(stations[i], "premium") for i in pick)
                     + sum(rules.leg_cost(leg, n == len(pick)) for n, leg in enumerate(legs)))
         best = min(score(c) for n in range(6) for c in combinations(range(len(stations)), n))
         got = score(fuel.choose(stations, miles, rules, {}))
@@ -350,6 +397,9 @@ class MemoryTests(unittest.TestCase):
             usage.add(7)
             self.assertEqual(usage.month(), google.searches + 7)
         self.assertEqual(fuel.Usage("/no/such/folder/usage.log").month(), 0)
+
+
+GOOD_HOURS = {"regularOpeningHours": GOOD["regularOpeningHours"]}
 
 
 def cafe(pid, mile, off=0.1, **changes):
@@ -615,6 +665,49 @@ class DayTests(unittest.TestCase):
         self.assertEqual(text.count("Data: Google Maps"), 1)
 
 
+class UnitTests(unittest.TestCase):
+    def run_plan(self, **rules):
+        google = DetourGoogle([place(f"s{m}", m, **GOOD) for m in range(10, 400, 10) if m != 200])
+        trip, _ = fuel.Trips().load(google, "0", "400")
+        [made] = fuel.plan_days(google, "0", "400", fuel.Rules(**rules), trip)
+        return made
+
+    def test_km_gives_the_same_plan_as_the_same_miles(self):
+        km = self.run_plan(low=112.65408, target=160.9344, high=185.07456, units="km")
+        self.assertEqual([s["id"] for s in km.stops], [s["id"] for s in self.run_plan().stops])
+
+    def test_km_defaults_and_text(self):
+        rules = fuel.Rules(units="km")
+        self.assertAlmostEqual(rules.high * 1.609344, 185)
+        self.assertLessEqual(rules.high, 115)
+        text = fuel.trip_text([self.run_plan(units="km", low=100, target=150, high=170,
+                                             day=date(2027, 6, 5), depart=time(8))])
+        self.assertIn("644 km", text)
+        self.assertIn("100 km/h", text)
+        self.assertNotRegex(text, r"\bmiles?\b|\bmi\b|Mile")
+        short = fuel.trip_text([self.run_plan(units="km", low=20, target=20, high=25)])
+        self.assertIn("OVER 25 KM", short)
+        self.assertNotRegex(short, r"\bmiles?\b|\bMILES\b")
+
+    def test_speed_changes_arrival(self):
+        when = {"day": date(2027, 6, 5), "depart": time(8)}
+        self.assertEqual(fuel.Rules(speed=50, **when).arrival(100, 0), datetime(2027, 6, 5, 10))
+        self.assertEqual(fuel.Rules(units="km", speed=80, **when).arrival(160 / 1.609344, 0),
+                         datetime(2027, 6, 5, 10))
+
+    def test_the_rider_chooses_the_grade(self):
+        def sells(*types):
+            return {**GOOD, "fuelOptions": {"fuelPrices": [{"type": t} for t in types]}}
+        google = CountedGoogle([place("regular only", 100, **sells("REGULAR_UNLEADED")),
+                                place("both", 101, **{**sells("REGULAR_UNLEADED", "PREMIUM"),
+                                                      "rating": 4.1})])
+        trip, _ = fuel.Trips().load(google, "0", "200")
+        for wanted, name in (("premium", "both"), ("regular", "regular only")):
+            [made] = fuel.plan_days(google, "0", "200", fuel.Rules(fuel=wanted), trip)
+            self.assertEqual([s["id"] for s in made.stops], [name])
+            self.assertNotIn("listed", str(made.flags))
+
+
 class McpTests(unittest.TestCase):
     def talk(self, *messages, places=()):
         class Trip(FakeGoogle):
@@ -663,7 +756,10 @@ class McpTests(unittest.TestCase):
                     {"origin": "0", "destination": "200", "lunch": "12:00"},
                     {"origin": "0", "destination": "200", "lunch_pick": 9},
                     {"origin": "0", "destination": "200", "hotel_pick": [1, "x"]},
-                    {"origin": "0", "destination": "200", "miles_per_day": 20},
+                    {"origin": "0", "destination": "200", "distance_per_day": 20},
+                    {"origin": "0", "destination": "200", "units": "leagues"},
+                    {"origin": "0", "destination": "200", "fuel": "rocket"},
+                    {"origin": "0", "destination": "200", "speed": 5},
                     {"origin": "0", "destination": "200", "via": "Reno"},
                     {"origin": "0", "destination": "200", "via": [{"minutes": 5}]},
                     {"origin": "0", "destination": "200", "via": [{"place": "x", "minutes": -1}]},

@@ -49,13 +49,30 @@ MIN_REVIEWS = 10         # with no fuel prices, fewer reviews than this is doubt
 SAME_PASS_MILES = 10     # route returns to a station after this: a second pass
 
 # Fleet-card or non-gasoline sites a rider can't count on.
-NOT_PUBLIC = re.compile(r"pacific pride|\bcfn\b|card ?lock|petrocard|\bcng\b", re.I)
+NOT_PUBLIC = re.compile(r"pacific pride|\bcfn\b|card ?lock|petrocard|\bcng\b|\bas ?24\b",
+                        re.I)
 
 TRAVEL_CENTER = re.compile(
-    r"flying j|\bpilot\b|love'?s|\bta\b|petro\b|space age|travel (center|stop|plaza)"
-    r"|truck (stop|plaza)|truck & travel", re.I)
+    r"flying j|\bpilot\b|love'?s|\bta\b|petro\b(?!.canada)|space age"
+    r"|travel (center|centre|stop|plaza)|truck ?(stop|plaza)|truck & travel|roadhouse|autohof"
+    r"|rastst(ä|ae)tte|autogrill|roadchef|welcome break|motorway services|onroute"
+    r"|[áa]rea de servicio|aire de ", re.I)
 
-MPH = 65                 # average moving speed, for arrival estimates
+HIGH_OCTANE = {"SP98", "SP99", "SP100"}
+REGULAR_UP = {"REGULAR_UNLEADED", "MIDGRADE", "PREMIUM", "SP91", "SP92", "SP95", *HIGH_OCTANE}
+GASOLINE = REGULAR_UP | {"SP91_E10", "SP95_E10"}
+# Google's names for fuel that suits a bike needing each grade: that one or better.
+# Numbers are the octane on pumps outside North America, where 95 is about US 91.
+GRADES = {
+    "premium": {"PREMIUM", "SP95", "SP95_E10", *HIGH_OCTANE},
+    "midgrade": {"MIDGRADE", "PREMIUM", "SP95", "SP95_E10", *HIGH_OCTANE},
+    "regular": GASOLINE,
+    "91": REGULAR_UP,
+    "95": {"PREMIUM", "SP95", *HIGH_OCTANE},
+    "95 E10": {"PREMIUM", "SP95", "SP95_E10", *HIGH_OCTANE},
+    "98": HIGH_OCTANE,
+    "any": None,
+}
 STOP_MINUTES = 18
 THIN_MILES = 25          # no usable station for this long: thin
 DRY_MILES = 50           # and for this long: dry, so top off before it
@@ -349,12 +366,16 @@ class Route:
 
 # --- Stations ---------------------------------------------------------------
 
-def premium(place):
-    """'yes', 'not listed' (other grades are priced), or 'unknown' (no data)."""
-    types = {p.get("type") for p in place.get("fuelOptions", {}).get("fuelPrices", [])}
-    if "PREMIUM" in types:
+def fuels(place):
+    """The kinds of fuel Google has prices for."""
+    return {p.get("type") for p in place.get("fuelOptions", {}).get("fuelPrices", [])} - {None}
+
+
+def grade(place, wanted="premium"):
+    """'yes', 'not listed' (other gasoline is priced), or 'unknown' (no data)."""
+    if wanted == "any" or fuels(place) & GRADES[wanted]:
         return "yes"
-    return "not listed" if types & {"REGULAR_UNLEADED", "MIDGRADE"} else "unknown"
+    return "not listed" if fuels(place) & GASOLINE else "unknown"
 
 
 def open_24h(place):
@@ -365,15 +386,33 @@ def open_24h(place):
     return len(periods) == 1 and "close" not in periods[0]
 
 
-def doubt(place):
-    """Why a rider shouldn't count on this place for gas, or '' if it looks fine."""
+def doubt(place, priced_here=True):
+    """Why a rider shouldn't count on this place for gas, or '' if it looks fine.
+
+    'priced_here' is whether Google has fuel prices in this country at all.
+    """
     if place.get("businessStatus") == "CLOSED_TEMPORARILY":
         return "temporarily closed"
-    if NOT_PUBLIC.search(place.get("displayName", {}).get("text", "")):
+    if NOT_PUBLIC.search(name_of(place)):
         return "cardlock/CNG"
-    if premium(place) == "unknown" and place.get("userRatingCount", 0) < MIN_REVIEWS:
-        return "unverified"
+    sold = fuels(place)
+    if sold and sold <= {"LPG", "METHANE"}:
+        return "LPG/CNG only"
+    if not sold & GASOLINE and place.get("userRatingCount", 0) < MIN_REVIEWS:
+        # With no prices to go by, posted hours are a sign of a real station.
+        if priced_here or open_24h(place) is None:
+            return "unverified"
     return ""
+
+
+def unpriced_countries(places):
+    """Countries where Google seems to have no fuel prices, such as Mexico."""
+    seen = {}
+    for place in places:
+        country = place.get("formattedAddress", "").split(", ")[-1]
+        seen.setdefault(country, []).append(bool(fuels(place)))
+    return {country for country, priced in seen.items()
+            if country not in ("", "USA", "Canada") and sum(priced) < len(priced) / 10}
 
 
 def gaps(miles, start, end):
@@ -382,31 +421,39 @@ def gaps(miles, start, end):
     return [(b - a, a, b) for a, b in zip(marks, marks[1:])]
 
 
-def merge(places):
+def merge(places, doubt=doubt):
     """One place per street address: a pump and its shop are often listed apart."""
     groups = {}
     for place in places:
-        address = place.get("formattedAddress", "")
-        key = address.lower() if address[:1].isdigit() else place["id"]
-        groups.setdefault(key, []).append(place)
+        address = place.get("formattedAddress", "").lower()
+        if address[:1].isdigit():
+            groups.setdefault(address, []).append(place)
+            continue
+        # "Hauptstr. 5" is one spot but "Eyre Hwy" is a long road, so check distance too.
+        for n in range(len(groups) + 1):
+            group = groups.setdefault((address or place["id"], n), [])
+            if not group or miles_between(where(group[0]), where(place)) < 0.1:
+                group.append(place)
+                break
     # Best listing: usable, then has fuel data, then most reviewed.
-    return [max(group, key=lambda p: (not doubt(p), premium(p) != "unknown",
+    return [max(group, key=lambda p: (not doubt(p), bool(fuels(p) & GASOLINE),
                                       p.get("userRatingCount", 0)))
             for group in groups.values()]
 
 
 def build(places, route, max_off):
+    places = [p for p in places if p.get("businessStatus") != "CLOSED_PERMANENTLY"]
+    unpriced = unpriced_countries(places)
+    check = lambda p: doubt(p, p.get("formattedAddress", "").split(", ")[-1] not in unpriced)
     stations = []
-    for place in merge(p for p in places
-                       if p.get("businessStatus") != "CLOSED_PERMANENTLY"):
+    for place in merge(places, check):
         for mile, off in route.passes(where(place), max_off):
             stations.append({
                 "id": place["id"], "mile": mile, "off_route": off,
                 "name": name_of(place),
                 "address": place.get("formattedAddress", ""),
                 "rating": place.get("rating"), "reviews": place.get("userRatingCount", 0),
-                "open_24h": open_24h(place), "premium": premium(place),
-                "doubt": doubt(place), "raw": place})
+                "open_24h": open_24h(place), "doubt": check(place), "raw": place})
     return sorted(stations, key=lambda s: s["mile"])
 
 
@@ -515,20 +562,53 @@ def picks(value):
     return found
 
 
+class Units:
+    """How distances are typed and shown. Everything inside is in miles."""
+
+    def __init__(self, short, word, mile, speed, legs, day):
+        self.short, self.word, self.mile = short, word, mile   # 'mile': units in one
+        self.speed, self.legs, self.day = speed, legs, day     # usual values
+
+    def of(self, miles):
+        return miles * self.mile
+
+    def far(self, miles, digits=0):
+        return f"{self.of(miles):.{digits}f} {self.short}"
+
+
+UNITS = {"mi": Units("mi", "miles", 1, 65, (70, 100, 115), MIN_DAY),
+         "km": Units("km", "km", METERS_PER_MILE / 1000, 100, (110, 160, 185), 240)}
+
+
 class Rules:
-    def __init__(self, low=70, target=100, high=115, day=None, depart=None, today=None,
+    """What the rider wants. Distances and speed come in their units, and are kept in miles."""
+
+    def __init__(self, low=None, target=None, high=None, day=None, depart=None, today=None,
                  lunch=None, lunch_pick=1, day_miles=None, hotel_pick=1,
-                 visits=()):
+                 visits=(), units="mi", fuel="premium", speed=None):
+        if units not in UNITS:
+            raise FuelError("Units must be mi or km.")
+        if fuel not in GRADES:
+            raise FuelError(f"Fuel must be one of: {', '.join(GRADES)}.")
+        self.units, self.fuel = UNITS[units], fuel
+        speed = self.units.speed if speed is None else speed
+        if not 10 <= speed <= 200:
+            raise FuelError("Average speed must be 10 to 200.")
+        low, target, high = (usual if n is None else n for n, usual
+                             in zip((low, target, high), self.units.legs))
         if not 0 < low <= target <= high:
             raise FuelError("Leg lengths must go up: min, target, max.")
-        self.low, self.target, self.high = low, target, high
+        self.low, self.target, self.high, self.speed = (
+            n / self.units.mile for n in (low, target, high, speed))
         self.day, self.depart, self.today = day, depart, today
         if lunch and not (day and depart):
             raise FuelError("A lunch time needs a travel day and a departure time.")
-        if day_miles and not day_miles >= MIN_DAY:
-            raise FuelError(f"Miles per day must be {MIN_DAY} or more.")
+        if day_miles and not day_miles >= self.units.day:
+            raise FuelError(f"Distance per day must be {self.units.day} {self.units.word} "
+                            "or more.")
         self.lunch, self.lunch_picks = lunch, picks(lunch_pick)
-        self.day_miles, self.hotel_picks = day_miles, picks(hotel_pick)
+        self.day_miles = day_miles and day_miles / self.units.mile
+        self.hotel_picks = picks(hotel_pick)
         self.number = 0    # which day of the trip, from 0
         self.used = 0      # miles already on the tank at the start
         self.visits = visits   # for each via place: (minutes there, whether overnight)
@@ -554,7 +634,7 @@ class Rules:
         at = mile if marker is None else marker
         waits = self.waits + ([(self.meal["mile"], LUNCH_MINUTES)] if self.meal else [])
         return datetime.combine(self.day, self.depart) + timedelta(
-            hours=mile / MPH, minutes=stops_before * STOP_MINUTES
+            hours=mile / self.speed, minutes=stops_before * STOP_MINUTES
             + sum(minutes for place, minutes in waits if at > place))
 
     def closed(self, station, stops_before):
@@ -571,8 +651,8 @@ class Rules:
         return (self.target - miles) / 20 + max(0, self.low - miles) / 5
 
 
-def station_cost(s):
-    """How much worse than ideal: 24h travel center, 4.2+ stars, premium, at the exit."""
+def station_cost(s, fuel):
+    """How much worse than ideal: 24h travel center, 4.2+ stars, right fuel, at the exit."""
     cost = {True: 0, None: 1.5, False: 2}[s["open_24h"]]
     if not TRAVEL_CENTER.search(s["name"]):
         cost += 1
@@ -584,7 +664,7 @@ def station_cost(s):
         cost += 2.5
     elif s["rating"] < GOOD_RATING:
         cost += 1
-    cost += {"yes": 0, "unknown": 1, "not listed": 2.5}[s["premium"]]
+    cost += {"yes": 0, "unknown": 1, "not listed": 2.5}[grade(s["raw"], fuel)]
     return cost + max(0, s["off_route"] - 0.5) * 2
 
 
@@ -597,7 +677,7 @@ def choose(stations, miles, rules, known):
     start, end = -1, len(stations)
     mile = lambda i: 0 if i == start else miles if i == end else stations[i]["mile"]
     used = lambda i: rules.used if i == start else 0
-    quality = [station_cost(s) for s in stations]
+    quality = [station_cost(s, rules.fuel) for s in stations]
     layer, best = {start: ((0, 0, 0, 0), [])}, None
     # Two legs in a row that fit in one tank never need the stop between them,
     # so no sensible plan has more stops than this.
@@ -827,7 +907,8 @@ def lunch_choices(google, trip, stops, rules):
     for cost, choice in sorted(choices, key=lambda c: c[0]):
         best.setdefault(choice["id"], choice)
     if not best:
-        return [], (f"No well-rated sit-down place was found open near mile {middle} "
+        return [], (f"No well-rated sit-down place was found open near "
+                    f"{rules.units.short} {rules.units.of(middle):.0f} "
                     "at lunchtime.")
     return list(best.values())[:CHOICES], ""
 
@@ -835,9 +916,16 @@ def lunch_choices(google, trip, stops, rules):
 # --- Overnight stops ----------------------------------------------------------
 
 def town_of(address):
-    """'Ely' from '1 Main St, Ely, NV 89301, USA'."""
+    """'Ely' from '1 Main St, Ely, NV 89301, USA', and the like in other countries."""
     parts = address.split(", ")
-    return parts[-3] if len(parts) > 2 else address
+    if len(parts) < 3:
+        return address
+    # These put a state or province between the town and the country.
+    town = parts[-3 if parts[-1] in ("USA", "Canada", "Mexico", "Japan") else -2]
+    words = [w for w in town.split() if not re.search(r"\d", w)]   # drop postal codes
+    if len(words) > 1 and re.fullmatch(r"[A-Z]{2,3}", words[-1]):   # and 'SA' or 'BZ'
+        words.pop()
+    return " ".join(words) or town
 
 
 def one_per_town(hotels):
@@ -876,7 +964,8 @@ def hotel_choices(google, trip, start, end, rules):
             miles = miles_between(where(hotel), where(s["raw"]))
             closing = shut(s["raw"], arrive(mile))
             if miles <= FILL_NEAR and not closing:
-                options.append((station_cost(s) + miles * 2 + (closing is None), miles, s))
+                cost = station_cost(s, rules.fuel) + miles * 2 + (closing is None)
+                options.append((cost, miles, s))
         return min(options, key=lambda o: o[0], default=None)
 
     ideal = start + rules.day_miles
@@ -908,8 +997,9 @@ def hotel_choices(google, trip, start, end, rules):
             break
     if not hotels:
         raise FuelError(
-            f"No well-reviewed hotel with gas nearby was found near mile {ideal:.0f} "
-            f"(end of day {rules.number + 1}). Try different miles per day.")
+            "No well-reviewed hotel with gas nearby was found near "
+            f"{rules.units.short} {rules.units.of(ideal):.0f} (end of day "
+            f"{rules.number + 1}). Try another distance per day.")
 
     # Looking for dinner costs searches, so only do it for the likeliest hotels.
     likely = one_per_town(sorted(hotels, key=lambda h: h["cost"]))[:CHOICES * 2]
@@ -950,7 +1040,7 @@ def own_stay(trip, place, mile, start, rules):
                if not s["doubt"] and start < s["mile"] and abs(s["mile"] - mile) <= FILL_BEFORE]
     at = evening(rules, mile - start)
     options = [o for o in options if not shut_at(o[1]["raw"], at, rules)] or options
-    near = [(station_cost(s) + miles * 2, miles, s) for miles, s in options
+    near = [(station_cost(s, rules.fuel) + miles * 2, miles, s) for miles, s in options
             if miles <= FILL_NEAR and abs(s["mile"] - mile) <= 5]
     before = [(mile - s["mile"], miles, s) for miles, s in options if s["mile"] <= mile]
     best = min(near or before, key=lambda o: o[0], default=(0, None, None))
@@ -1033,7 +1123,8 @@ class Plan:
         if fill:
             self.flags[-2].append("fill up for tomorrow")
         elif self.stay:
-            self.flags[-1].append(f"no gas within {FILL_BEFORE} miles before here")
+            self.flags[-1].append(
+                f"no gas within {rules.units.far(FILL_BEFORE)} before here")
         self.safe = max([self.legs[0] + rules.used, *self.legs]) <= rules.high
         self.links = map_links(origin, destination, trip.route, self.stops, rules.meal)
 
@@ -1086,28 +1177,30 @@ def stretches(stations, route, rules):
 
 def flags(stops, legs, bare, route, rules):
     """Warnings for each row: every stop, then the destination."""
-    rows = []
+    rows, units = [], rules.units
     ends = [s["mile"] for s in stops] + [route.miles]
     for i, leg in enumerate(legs):
         notes = []
         if leg + (0 if i else rules.used) > rules.high:
-            notes.append(f"OVER {rules.high:g} MILES")
+            notes.append(f"OVER {units.of(rules.high):.0f} {units.word.upper()}")
         elif leg > rules.target:
             notes.append("long leg")
         if i < len(stops):
             s = stops[i]
             ahead = [g[0] for g in bare if g[1] < ends[i + 1] and g[2] > s["mile"]]
             if ahead and max(ahead) >= DRY_MILES:
-                notes.append(f"MUST TOP OFF: {max(ahead):.0f} dry miles ahead")
+                notes.append(f"MUST TOP OFF: {units.of(max(ahead)):.0f} dry {units.word} "
+                             "ahead")
             elif ahead:
-                notes.append(f"thin: {max(ahead):.0f} miles without gas ahead")
+                notes.append(f"thin: {units.of(max(ahead)):.0f} {units.word} without gas ahead")
             shut = rules.closed(s, i)
             if shut:
                 notes.append("CLOSED AT ARRIVAL" if rules.depart else "CLOSED THAT DAY")
             elif rules.day and shut is None:
                 notes.append("hours unknown")
-            if s["premium"] != "yes":
-                notes.append("premium " + s["premium"])
+            listed = grade(s["raw"], rules.fuel)
+            if listed != "yes":
+                notes.append(f"{rules.fuel}{' octane' * rules.fuel.isdigit()} {listed}")
             if not s["rating"] or s["reviews"] < ENOUGH_REVIEWS:
                 notes.append("few reviews")
             elif s["rating"] < 4:
@@ -1154,24 +1247,26 @@ def map_links(origin, destination, route, stops, meal=None):
 
 
 def lunch_text(made, choice):
+    units = made.rules.units
     stop = made.beside(choice)
     facts = [f"{choice['rating']} stars ({choice['reviews']})", choice["kind"],
-             f"{choice['fuel_miles']:.1f} mi from fuel stop {stop}" if stop
-             else f"mile {choice['mile']:.0f}, {choice['off_route']:.1f} mi off route",
+             f"{units.far(choice['fuel_miles'], 1)} from fuel stop {stop}" if stop
+             else f"{units.short} {units.of(choice['mile']):.0f}, "
+                  f"{units.far(choice['off_route'], 1)} off route",
              "" if choice["hours_known"] else "hours unknown"]
     return " | ".join(f for f in facts if f)
 
 
-def hotel_text(h):
+def hotel_text(h, units):
     dinner = h["dinner"]
     facts = [f"{h['rating']} stars ({h['reviews']})", h["phone"],
-             f"gas {h['fuel_miles']:.1f} mi"]
+             f"gas {units.far(h['fuel_miles'], 1)}"]
     if dinner:
-        facts.append(f"dinner {dinner['miles']:.1f} mi: {dinner['name']}, {dinner['rating']} "
-                     f"stars{'' if dinner['hours_known'] else ', check hours'}")
+        facts.append(f"dinner {units.far(dinner['miles'], 1)}: {dinner['name']}, "
+                     f"{dinner['rating']} stars{'' if dinner['hours_known'] else ', check hours'}")
         if h["dinners"]:
             facts.append(f"{h['dinners']} good place{'' if h['dinners'] == 1 else 's'} "
-                         f"to eat within {WALK} mi")
+                         f"to eat within {units.far(WALK, 1)}")
     else:
         facts.append("no good sit-down dinner found nearby")
     return " | ".join(f for f in facts if f)
@@ -1181,7 +1276,8 @@ def trip_text(days):
     """The whole trip as text, one section for each day."""
     if len(days) == 1:
         return f"{plan_text(days[0])}\n{notes_text(days)}"
-    parts = [f"{sum(sum(d.legs) for d in days):.0f} miles in {len(days)} days."]
+    units = days[0].rules.units
+    parts = [f"{units.of(sum(sum(d.legs) for d in days)):.0f} {units.word} in {len(days)} days."]
     for made in days:
         day, ends = made.title()
         parts.append(f"=== {day}: {ends} ===\n{plan_text(made)}")
@@ -1189,9 +1285,9 @@ def trip_text(days):
 
 
 def notes_text(days):
-    rules, lines = days[0].rules, []
+    rules, units, lines = days[0].rules, days[0].rules.units, []
     if len(days) > 1:
-        lines.append("Each evening ends with a fill-up, and the miles from there to bed count "
+        lines.append("Each evening ends with a fill-up, and the distance from there to bed counts "
                      "toward the next morning's first leg.")
     if any(d.hotels for d in days):
         lines.append("Hotels are a shortlist: check rooms, prices and recent reviews before "
@@ -1203,18 +1299,21 @@ def notes_text(days):
                  else "no meals")
         if any(d.rules.waits for d in days):
             meals += ", plus the time at your own stops"
-        lines.append(f"Arrival times assume {MPH} mph, {STOP_MINUTES} minutes per fuel stop "
-                     f"and {meals}, in the starting point's time zone. After a zone change, "
+        lines.append(f"Arrival times assume {units.of(rules.speed):.0f} "
+                     f"{'mph' if units.mile == 1 else 'km/h'}, {STOP_MINUTES} minutes per fuel "
+                     f"stop and {meals}, in the starting point's time zone. After a zone change, "
                      "check hours yourself.")
     lines.append("Data: Google Maps")
     if not all(d.safe for d in days):
-        lines.append(f"\nNOT SAFE AS PLANNED: a leg is over {rules.high:g} miles and no usable "
+        lines.append(f"\nNOT SAFE AS PLANNED: a leg is over "
+                     f"{units.of(rules.high):.0f} {units.word} and no usable "
                      "station can split it. Change the route or carry fuel.")
     return "\n".join(lines)
 
 
 def plan_text(made):
     lines, rules, stops, legs = [], made.rules, made.stops, made.legs
+    units = rules.units
     say = lines.append
     pad = " " * 27
 
@@ -1234,7 +1333,7 @@ def plan_text(made):
                     say(f"{pad}{row['minutes']:.0f} minutes")
 
     mile = 0
-    say(f"{'#':>2} {'Mile':>6} {'Leg':>5}  {'Arrive':<9} Stop")
+    say(f"{'#':>2} {'Mile' if units.mile == 1 else 'Km':>6} {'Leg':>5}  {'Arrive':<9} Stop")
     for i, leg in enumerate(legs):
         extra_rows(i)
         mile += leg
@@ -1243,22 +1342,23 @@ def plan_text(made):
         name = f"{end['name']}, {end['address']}" if end else made.destination
         if last and end:
             name = f"HOTEL: {name}" if made.hotels else f"STAY: {end['name']}"
-        say(f"{'' if last else i + 1:>2} {mile:6.0f} {leg:5.0f}  "
+        say(f"{'' if last else i + 1:>2} {units.of(mile):6.0f} {units.of(leg):5.0f}  "
             f"{clock(made.arrival(i)):<9} {name}")
-        detail = [hotel_text(end)] if last and made.hotels else [] if last else [
+        detail = [hotel_text(end, units)] if last and made.hotels else [] if last else [
             f"{stops[i]['rating']} stars ({stops[i]['reviews']})" if stops[i]["rating"]
             else "no rating",
             {True: "24h", False: "not 24h", None: "24h unknown"}[stops[i]["open_24h"]]]
         if detail + made.flags[i]:
             say(pad + " | ".join(detail + made.flags[i]))
-    say(f"\n{sum(legs):.0f} miles, {len(stops)} fuel stop{'' if len(stops) == 1 else 's'}. "
+    say(f"\n{units.of(sum(legs)):.0f} {units.word}, {len(stops)} fuel "
+        f"stop{'' if len(stops) == 1 else 's'}. "
         f"{'' if rules.number else 'Assumes a full tank at the start. '}"
-        "Leg miles are Google's driving distances"
+        "Legs are Google's driving distances"
         + (", including the lunch detour." if rules.meal else "."))
     if made.safe and not made.stay:
         left = rules.high - legs[-1] - (0 if stops else rules.used)
-        say(f"You arrive with about {left:.0f} miles left before "
-            f"your {rules.high:g}-mile limit.")
+        say(f"You arrive with about {units.of(left):.0f} {units.word} left before "
+            f"your {units.far(rules.high)} limit.")
     others = [(n, c) for n, c in enumerate(made.lunches, 1) if c is not rules.meal]
     if others:
         say("Other lunch choices:")
@@ -1271,40 +1371,43 @@ def plan_text(made):
         say("Other hotel choices:")
         for n, h in others:
             say(f"  {n}. {h['name']}, {h['address']} (day of "
-                f"{h['mile'] - made.trip.start:.0f} mi | {hotel_text(h)})")
+                f"{units.far(h['mile'] - made.trip.start)} | {hotel_text(h, units)})")
     for n, h in enumerate(made.hotels, 1):
         if h["link"]:
             say(f"Reviews for hotel {n}: {h['link']}")
     for length, a, b in made.bare:
         kind = "Dry" if length >= DRY_MILES else "Thin"
-        say(f"{kind} stretch: {length:.0f} miles, from mile {a:.0f} to {b:.0f}.")
+        say(f"{kind} stretch: {units.of(length):.0f} {units.word}, from {units.short} "
+            f"{units.of(a):.0f} to {units.of(b):.0f}.")
         for s in made.trip.stations:
             if a < s["mile"] < b and s["doubt"]:
                 say(f"  Not counted, {s['doubt']}: {s['name']}, {s['address']} "
-                    f"(mile {s['mile']:.0f})")
+                    f"({units.short} {units.of(s['mile']):.0f})")
     for n, link in enumerate(made.links, 1):
         part = f" part {n} of {len(made.links)}" if len(made.links) > 1 else ""
         say(f"\nGoogle Maps{part}: {link}")
     return "\n".join(lines)
 
 
-def list_text(route, stations, searches):
-    lines = []
+def list_text(route, stations, searches, rules):
+    lines, units = [], rules.units
     say = lines.append
-    say(f"{'Mile':>6}  {'Off':>4}  {'Rating':<11} {'24h':<4} {'Premium':<11} Station")
+    fuel = rules.fuel.capitalize()
+    say(f"{'Mile' if units.mile == 1 else 'Km':>6}  {'Off':>4}  {'Rating':<11} {'24h':<4} "
+        f"{fuel:<11} Station")
     for s in stations:
         rating = f"{s['rating']} ({s['reviews']})" if s["rating"] else "-"
         hours = {True: "yes", False: "no", None: "?"}[s["open_24h"]]
         note = f" [{s['doubt'].upper()}]" if s["doubt"] else ""
-        say(f"{s['mile']:6.1f}  {s['off_route']:4.1f}  {rating:<11} {hours:<4} "
-              f"{s['premium']:<11} {s['name']}{note}, {s['address']}")
+        say(f"{units.of(s['mile']):6.1f}  {units.of(s['off_route']):4.1f}  {rating:<11} "
+            f"{hours:<4} {grade(s['raw'], rules.fuel):<11} {s['name']}{note}, {s['address']}")
     usable = usable_miles(stations)
     gap, start, end = max(gaps(usable, 0, route.miles))
-    say(f"\n{route.miles:.0f} miles, {len(stations)} stations ({len(usable)} usable), "
-          f"{searches} station searches used.")
-    say(f"Longest stretch without a usable station: {gap:.0f} miles "
-          f"(mile {start:.0f} to {end:.0f}).")
-    say("'Off' is straight-line miles from the route. Data: Google Maps")
+    say(f"\n{units.of(route.miles):.0f} {units.word}, {len(stations)} stations "
+        f"({len(usable)} usable), {searches} station searches used.")
+    say(f"Longest stretch without a usable station: {units.of(gap):.0f} {units.word} "
+        f"({units.short} {units.of(start):.0f} to {units.of(end):.0f}).")
+    say(f"'Off' is straight-line {units.word} from the route. Data: Google Maps")
     return "\n".join(lines)
 
 
@@ -1317,8 +1420,8 @@ TOOL = {
         "Plan fuel stops for a motorcycle trip, using real gas stations and Google "
         "driving distances. Use this instead of estimating fuel legs from exit numbers or "
         "memory. Returns each stop's leg miles, street address, rating, 24-hour status and "
-        "warnings (over the leg limit, mandatory top-off, closed, premium not listed), plus a "
-        "Google Maps link. For a trip of several days, set miles_per_day "
+        "warnings (over the leg limit, mandatory top-off, closed, fuel grade not listed), plus a "
+        "Google Maps link. For a trip of several days, set distance_per_day "
         "to split it and get hotel choices for each night; they're a shortlist, so tell the "
         "rider to read reviews before booking. Otherwise call it once per riding day. "
         "Uses about 7 paid Google searches per 100 miles, plus about 10 to 20 a night. "
@@ -1350,16 +1453,25 @@ TOOL = {
                            "items": {"type": "integer", "minimum": 1, "maximum": CHOICES},
                            "description": "Which lunch choice to use, one number per day. "
                                           "Default 1"},
-            "miles_per_day": {"type": "number", "minimum": MIN_DAY,
-                              "description": "Split the trip into days of about this many "
-                                             "miles, each ending at a hotel near gas"},
+            "units": {"type": "string", "enum": list(UNITS),
+                      "description": "Units for every distance and speed here and in the "
+                                     "answer. Default mi"},
+            "fuel": {"type": "string", "enum": list(GRADES),
+                     "description": "Lowest grade the bike needs; better ones count too. "
+                                    "Numbers are octane outside North America. '95 E10' "
+                                    "means E10 is fine. Default premium"},
+            "speed": {"type": "number",
+                      "description": "Average moving speed, default 65 mph or 100 km/h"},
+            "distance_per_day": {"type": "number", "minimum": MIN_DAY,
+                                 "description": "Split the trip into days of about this "
+                                                "length, each ending at a hotel near gas"},
             "hotel_pick": {"type": "array",
                            "items": {"type": "integer", "minimum": 1, "maximum": CHOICES},
                            "description": "Which hotel choice to use, one number per night. "
                                           "Default 1. Changing one changes later days"},
-            "min_leg": {"type": "number", "description": "Miles, default 70"},
-            "target_leg": {"type": "number", "description": "Miles, default 100"},
-            "max_leg": {"type": "number", "description": "Hard limit in miles, default 115"},
+            "min_leg": {"type": "number", "description": "Default 70 mi or 110 km"},
+            "target_leg": {"type": "number", "description": "Default 100 mi or 160 km"},
+            "max_leg": {"type": "number", "description": "Hard limit, default 115 mi or 185 km"},
             "refresh": {"type": "boolean",
                         "description": "Search again instead of reusing recent stations"},
         },
@@ -1388,16 +1500,17 @@ def read_args(args):
         day = date.fromisoformat(args["date"]) if args.get("date") else None
         depart = time.fromisoformat(args["depart"]) if args.get("depart") else None
         lunch = time.fromisoformat(args["lunch"]) if args.get("lunch") else None
-        day_miles = float(args["miles_per_day"]) if args.get("miles_per_day") else None
+        number = lambda name: float(args[name]) if args.get(name) else None
+        day_miles, speed = number("distance_per_day"), number("speed")
         visits = [(float(v.get("minutes") or 0), v.get("overnight") is True) for v in via]
         if not all(0 <= minutes <= 720 for minutes, _ in visits):
             raise FuelError("Time at a stop must be 0 to 720 minutes.")
-        legs = [float(args.get(name) or usual) for name, usual in
-                (("min_leg", 70), ("target_leg", 100), ("max_leg", 115))]
+        legs = [number(name) for name in ("min_leg", "target_leg", "max_leg")]
     except (TypeError, ValueError) as err:
         raise FuelError(f"Bad value: {err}") from None
     return args["origin"], args["destination"], [v["place"] for v in via], Rules(
-        *legs, day=day, depart=depart, lunch=lunch, day_miles=day_miles, visits=visits,
+        *legs, day=day, depart=depart, lunch=lunch, day_miles=day_miles, visits=visits, speed=speed,
+        units=args.get("units") or "mi", fuel=args.get("fuel") or "premium",
         lunch_pick=args.get("lunch_pick"), hotel_pick=args.get("hotel_pick"))
 
 
@@ -1518,19 +1631,27 @@ def main():
                         metavar=("MINUTES", "PLACE"), help="your own stop, with time spent")
     parser.add_argument("--sleep", action=Visit, default=[], dest="via", metavar="PLACE",
                         help="your own overnight stay: a friend's house, a booking")
-    parser.add_argument("--max-off", type=float, default=2, help="miles from route (default 2)")
+    parser.add_argument("--max-off", type=float,
+                        help="how far from the route to look (default 2 miles)")
     parser.add_argument("--max-requests", type=int, default=PLAN_SEARCH_LIMIT,
                         help=f"most searches to make (default {PLAN_SEARCH_LIMIT})")
-    parser.add_argument("--legs", type=float, nargs=3, default=(70, 100, 115),
-                        metavar=("MIN", "TARGET", "MAX"), help="miles (default 70 100 115)")
+    parser.add_argument("--legs", type=float, nargs=3, default=(None,) * 3,
+                        metavar=("MIN", "TARGET", "MAX"),
+                        help="leg lengths (default 70 100 115 mi, or 110 160 185 km)")
+    parser.add_argument("--units", choices=UNITS, default="mi",
+                        help="for every distance and speed (default mi)")
+    parser.add_argument("--fuel", choices=GRADES, default="premium",
+                        help="lowest grade your bike needs (default premium)")
+    parser.add_argument("--speed", type=float,
+                        help="average moving speed (default 65 mph or 100 km/h)")
     parser.add_argument("--date", type=date.fromisoformat, help="travel day, YYYY-MM-DD")
     parser.add_argument("--depart", type=time.fromisoformat, help="start time, HH:MM (24h)")
     parser.add_argument("--lunch", type=time.fromisoformat,
                         help="when to eat, HH:MM (24h); needs --date and --depart")
     parser.add_argument("--lunch-pick", metavar="N,N",
                         help="plan around lunch choice N, one per day (default 1)")
-    parser.add_argument("--day-miles", type=float, metavar="MILES",
-                        help="split the trip into days of about this many miles")
+    parser.add_argument("--per-day", type=float, metavar="DISTANCE",
+                        help="split the trip into days of about this length")
     parser.add_argument("--hotel-pick", metavar="N,N",
                         help="use hotel choice N, one per night (default 1)")
     parser.add_argument("--all", action="store_true",
@@ -1545,27 +1666,30 @@ def main():
     try:
         rules = Rules(*args.legs, day=args.date, depart=args.depart,
                       lunch=args.lunch, lunch_pick=args.lunch_pick,
-                      day_miles=args.day_miles, hotel_pick=args.hotel_pick, visits=visits)
+                      day_miles=args.per_day, hotel_pick=args.hotel_pick, visits=visits,
+                      units=args.units, fuel=args.fuel, speed=args.speed)
+        max_off = 2 if args.max_off is None else args.max_off / rules.units.mile
         google = Google(get_key(), args.max_requests, Usage())
         if not (args.all or args.inspect):
             text, safe = run_plan(google, args.origin, args.destination, args.via, rules,
-                                  args.max_off)
+                                  max_off)
             print(text)
             sys.exit(0 if safe else 2)
         route = google.route(args.origin, args.destination, args.via)
-        stations = find_stations(google, route, args.max_off)
+        stations = find_stations(google, route, max_off)
     except FuelError as err:
         sys.exit(str(err))
     if args.inspect:
         unique = {s["id"]: s for s in stations}.values()
-        priced = [s for s in unique if s["premium"] != "unknown"]
+        priced = [s for s in unique if fuels(s["raw"]) & GASOLINE]
         if unique:
             print(json.dumps((priced or list(unique))[0]["raw"], indent=2))
         for answer in ("yes", "not listed", "unknown"):
-            print(f"premium {answer}: {sum(s['premium'] == answer for s in unique)}")
+            count = sum(grade(s["raw"], args.fuel) == answer for s in unique)
+            print(f"{args.fuel} {answer}: {count}")
         print(f"hours known: {sum(s['open_24h'] is not None for s in unique)} of {len(unique)}")
         return
-    print(list_text(route, stations, google.searches))
+    print(list_text(route, stations, google.searches, rules))
     print(usage_text(google))
 
 
