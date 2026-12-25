@@ -116,10 +116,13 @@ you enter are sent to Google. Not affiliated with Google.
 
 ## Roadmap
 
-1. **Swap a stop:** click another station on the strip and see the legs update.
-2. **Map view:** the same plan on a Google map.
-3. **Multi-day trips:** plan each day around overnight stops.
-4. **Better arrival times:** meal stops and time zones.
+1. **Lunch stop:** a good sit-down place near a fuel stop, open when you get there.
+2. **Swap a stop:** click another station on the strip and see the legs update.
+3. **Worth a stop:** attractions and roadside oddities near the route, with fuel
+   replanned around your picks.
+4. **Map view:** the same plan on a Google map.
+5. **Multi-day trips:** plan each day around overnight stops.
+6. **Better arrival times:** time zones.
 
 Maybe later: GPX export using OpenStreetMap stations.
 
