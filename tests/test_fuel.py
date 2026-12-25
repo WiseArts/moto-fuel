@@ -1,4 +1,6 @@
 import io
+import tempfile
+import time as clock
 import json
 import os
 import sys
@@ -286,6 +288,65 @@ class LinkTests(unittest.TestCase):
         query = self.read(fuel.map_links("A", "Z", route, self.stops(2, "s{}"))[0])
         self.assertEqual(query["waypoints"], "s1|Via Town|s2")
         self.assertNotIn("waypoint_place_ids", query)
+
+
+class CountedGoogle(FakeGoogle):
+    def route(self, origin, destination, via=()):
+        return fuel.Route(north(200), 200)
+
+
+class MemoryTests(unittest.TestCase):
+    places = [place("a", 95, **GOOD), place("b", 60, **{**GOOD, "rating": 4.0})]
+
+    def test_replanning_a_trip_makes_no_new_searches(self):
+        trips = fuel.Trips()
+        first, again, refreshed, other = (CountedGoogle(self.places) for _ in range(4))
+        fuel.run_plan(first, "0", "200", [], fuel.Rules(), trips=trips)
+        text, _ = fuel.run_plan(again, " 0 ", "200", [], fuel.Rules(50, 60, 145), trips=trips)
+        self.assertGreater(first.searches, 0)
+        self.assertEqual(again.searches, 0)
+        self.assertIn("no new searches", text)
+        trips.load(refreshed, "0", "200", refresh=True)
+        self.assertEqual(refreshed.searches, first.searches)
+        trips.load(other, "0", "200", ["50"])
+        self.assertGreater(other.searches, 0)
+
+    def test_reused_trip_plans_the_same_as_a_new_one(self):
+        trips = fuel.Trips()
+        for rules in (fuel.Rules(), fuel.Rules(40, 60, 140), fuel.Rules()):
+            used, _ = trips.load(CountedGoogle(self.places), "0", "200")
+            new, _ = fuel.Trips().load(CountedGoogle(self.places), "0", "200")
+            plans = [fuel.plan(CountedGoogle(self.places), "0", "200", t.route, t.stations,
+                               rules, t.known) for t in (used, new)]
+            self.assertEqual([s["id"] for s in plans[0][0]], [s["id"] for s in plans[1][0]])
+            self.assertEqual(plans[0][1], plans[1][1])
+
+    def test_trips_are_forgotten(self):
+        trips = fuel.Trips(seconds=0.05)
+        trips.load(CountedGoogle(self.places), "0", "200")
+        self.assertEqual(len(trips.trips), 1)
+        clock.sleep(0.3)
+        self.assertEqual(trips.trips, {})
+        trips = fuel.Trips()
+        for n in range(fuel.TRIP_COUNT + 3):
+            trips.load(CountedGoogle(self.places), "0", "200", [str(n)])
+        self.assertEqual(len(trips.trips), fuel.TRIP_COUNT)
+
+    def test_usage_counts_this_month_only(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "usage.log")
+            with open(path, "w") as log:
+                log.write("2001-01 50\nnot a line\n")
+            usage = fuel.Usage(path)
+            google = CountedGoogle(self.places)
+            google.usage = usage
+            trips = fuel.Trips()
+            trips.load(google, "0", "200")
+            trips.load(google, "0", "200")
+            self.assertEqual(usage.month(), google.searches)
+            usage.add(7)
+            self.assertEqual(usage.month(), google.searches + 7)
+        self.assertEqual(fuel.Usage("/no/such/folder/usage.log").month(), 0)
 
 
 class McpTests(unittest.TestCase):

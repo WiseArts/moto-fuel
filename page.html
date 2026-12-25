@@ -85,6 +85,8 @@ ol li:first-child { border-top: 0; }
 .what div { color: var(--soft); font-size: .9375rem; }
 .what .flags { color: var(--ink); } .what .flags.bad { color: var(--dry); font-weight: 600; }
 .links { margin: 18px 0; display: flex; gap: 10px; flex-wrap: wrap; }
+.links button { background: none; color: var(--ink); border: 1px solid var(--soft); }
+#used { margin-left: auto; color: var(--soft); font-size: .9375rem; }
 .links a { color: #fff; background: var(--sign); padding: 11px 18px; border-radius: 6px;
   font-weight: 600; text-decoration: none; }
 details { margin-top: 24px; } summary { cursor: pointer; font-weight: 600; }
@@ -117,7 +119,7 @@ th, td { text-align: left; padding: 6px 12px 6px 0; border-bottom: 1px solid var
       <label>Limit (mi)<input name="max_leg" type="number" min="1" value="115" required></label>
     </div>
   </fieldset>
-  <div class="go"><button>Plan fuel stops</button><span id="status" role="status"></span></div>
+  <div class="go"><button>Plan fuel stops</button><span id="status" role="status"></span><span id="used"></span></div>
 </form>
 <div id="result"></div>
 </main>
@@ -141,26 +143,38 @@ function say(text, error) {
   status.className = error ? "error" : "";
 }
 
-form.addEventListener("submit", async event => {
+function showUsed(usage) {
+  document.getElementById("used").textContent =
+    `About ${usage.month.toLocaleString()} of ${usage.free.toLocaleString()} free searches used this month`;
+}
+fetch("/usage").then(r => r.json()).then(showUsed).catch(() => {});
+
+form.addEventListener("submit", event => {
   event.preventDefault();
+  runPlan(false);
+});
+
+async function runPlan(refresh) {
   const data = Object.fromEntries(new FormData(form));
   data.via = data.via.split("\n").map(v => v.trim()).filter(Boolean);
   if (data.depart && !data.date) return say("Pick a travel day to use a departure time.", true);
+  data.refresh = refresh;
   button.disabled = true;
   result.replaceChildren();
-  say("Finding stations and checking distances. This takes about 10 seconds.");
+  say("Finding stations and checking distances. A new trip takes about 10 seconds.");
   try {
     const response = await fetch("/plan", {method: "POST", body: JSON.stringify(data),
       headers: {"Content-Type": "application/json"}});
-    const plan = await response.json();
-    if (!response.ok) throw new Error(plan.error);
-    draw(plan);
-    say("");
+    const made = await response.json();
+    if (!response.ok) throw new Error(made.error);
+    draw(made);
+    showUsed(made.usage);
+    say(made.reused ? `Reused stations from ${made.loaded}: no new searches.` : `Used ${made.searches} station searches.`);
   } catch (error) {
     say(error instanceof TypeError ? "Can't reach moto-fuel. Is it still running?" : error.message, true);
   }
   button.disabled = false;
-});
+}
 
 function strip(plan) {
   const at = mile => `${100 * mile / plan.miles}%`;
@@ -233,6 +247,11 @@ function draw(plan) {
     link.href = url; link.target = "_blank"; link.rel = "noopener noreferrer";
     links.append(link);
   });
+  const refresh = make("button", "", "Refresh stations");
+  refresh.type = "button";
+  refresh.title = "Runs the station searches again";
+  refresh.addEventListener("click", () => runPlan(true));
+  links.append(refresh);
   result.append(links);
 
   const body = make("tbody", "", ...plan.stations.map(s => make("tr", "", ...[round(s.mile),

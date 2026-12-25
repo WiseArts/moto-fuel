@@ -56,7 +56,7 @@ Your key stays on your computer and is sent only to Google.
 
 This opens a page on your own computer. Enter a trip to see its stops, legs, and
 dry stretches on a strip drawn to scale. Only your computer can open the page, and
-it stops after 300 station searches until you restart it.
+it stops making station searches after 300 until you restart it.
 
 ### Command line
 
@@ -98,6 +98,13 @@ premium unknown or not listed, low rating, few reviews. Cardlock/CNG, unverified
 and temporarily closed places are never chosen.
 
 ## Cost
+
+Changing the date, departure time or leg lengths of a trip you just planned is free:
+the page and the MCP tool keep its stations in memory for up to an hour. They're never
+saved to disk, and closing the app clears them. "Refresh stations" searches again.
+
+The tool counts its searches each month and shows the total. The count is kept in
+`usage.log`, next to the code, and covers only this copy of the tool.
 
 About 7 station searches per 100 miles. In December 2026 Google gave 1,000 of
 these a month free, then charged $40 per 1,000, so a 1,000-mile trip used about 75

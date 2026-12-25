@@ -1,5 +1,7 @@
 import http.client
 import json
+import os
+import tempfile
 import threading
 import unittest
 from http.server import ThreadingHTTPServer
@@ -16,7 +18,15 @@ class Trip(FakeGoogle):
 class WebTests(unittest.TestCase):
     def setUp(self):
         places = [place("Good Gas", 100, **GOOD)]
-        self.planner = web.Planner(lambda limit: Trip(places, limit))
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        usage = fuel.Usage(os.path.join(folder.name, "usage.log"))
+
+        def connect(limit):
+            google = Trip(places, limit)
+            google.usage = usage
+            return google
+        self.planner = web.Planner(connect, usage)
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), web.handler(self.planner))
         self.port = self.server.server_address[1]
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -47,6 +57,18 @@ class WebTests(unittest.TestCase):
         self.assertEqual([s["name"] for s in plan["stops"]], ["Good Gas"])
         self.assertAlmostEqual(sum(plan["legs"]), 200, places=1)
         self.assertLess(self.planner.left, fuel.MCP_SEARCH_LIMIT)
+
+    def test_replan_is_free_even_when_searches_run_out(self):
+        trip = {"origin": "0", "destination": "200"}
+        first = json.loads(self.send(body=trip)[1])
+        self.planner.left = 0
+        again = json.loads(self.send(body={**trip, "date": "2027-06-05"})[1])
+        self.assertEqual((first["reused"], again["reused"], again["searches"]), (False, True, 0))
+        self.assertEqual(again["usage"]["month"], first["searches"])
+        self.assertEqual(json.loads(self.send("GET", "/usage")[1])["month"], first["searches"])
+        status, body = self.send(body={**trip, "refresh": True})
+        self.assertEqual(status, 400)
+        self.assertIn("Restart", json.loads(body)["error"])
 
     def test_errors_are_readable(self):
         status, body = self.send(body={"origin": "0"})

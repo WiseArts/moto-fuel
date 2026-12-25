@@ -54,6 +54,10 @@ LINK_STOPS = 9           # most waypoints Google allows in one Maps link
 LINK_LENGTH = 2048       # and its most characters
 MCP_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 MCP_SEARCH_LIMIT = 300   # station searches per server run, over all calls
+TRIP_SECONDS = 3600      # how long a trip's stations stay in memory
+TRIP_COUNT = 10          # and how many trips
+FREE_SEARCHES = 1000     # Google's free station searches a month (December 2026)
+USAGE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "usage.log")
 
 
 class FuelError(Exception):
@@ -75,11 +79,42 @@ def get_key():
     return key
 
 
+class Usage:
+    """Counts station searches by month. Holds no Google data.
+
+    Each line is 'YYYY-MM count'. Only ever appending keeps it right when the page,
+    the command line and an AI app run at once.
+    """
+
+    def __init__(self, path=USAGE_FILE):
+        self.path = path
+
+    def add(self, count=1):
+        try:
+            with open(self.path, "a") as log:
+                log.write(f"{date.today():%Y-%m} {count}\n")
+        except OSError:
+            pass   # a missing count mustn't stop a plan
+
+    def month(self):
+        this, total = f"{date.today():%Y-%m}", 0
+        try:
+            with open(self.path) as log:
+                for line in log:
+                    parts = line.split()
+                    if len(parts) == 2 and parts[0] == this and parts[1].isdigit():
+                        total += int(parts[1])
+        except OSError:
+            pass
+        return total
+
+
 class Google:
     """Makes the calls, and refuses to go past max_requests station searches."""
 
-    def __init__(self, key, max_requests=100):
+    def __init__(self, key, max_requests=100, usage=None):
         self.key = key
+        self.usage = usage
         self.max_requests = max_requests
         self.searches = 0
         self.lock = threading.Lock()
@@ -141,10 +176,15 @@ class Google:
         found = []
         while True:
             with self.lock:
+                if self.max_requests <= 0:
+                    raise FuelError("This session has used all its station searches. "
+                                    "Restart moto-fuel to continue.")
                 if self.searches >= self.max_requests:
                     raise FuelError(f"Stopped at {self.max_requests} station searches. "
                                     "Raise --max-requests to allow more.")
                 self.searches += 1
+                if self.usage:
+                    self.usage.add()
             page = self.post(SEARCH_URL, body, STATION_FIELDS)
             found += page.get("places", [])
             token = page.get("nextPageToken")
@@ -496,10 +536,13 @@ def choose(stations, miles, rules, known):
     return best[1]
 
 
-def plan(google, origin, destination, route, stations, rules):
-    """Choose stops, check every leg with Google, and choose again if one is long."""
+def plan(google, origin, destination, route, stations, rules, known=None):
+    """Choose stops, check every leg with Google, and choose again if one is long.
+
+    'known' collects checked legs. Pass it again only with the same stations.
+    """
     usable = [s for s in stations if not s["doubt"]]
-    start, end, known = -1, len(usable), {}
+    start, end, known = -1, len(usable), {} if known is None else known
 
     def check(leg):
         a, b = leg
@@ -518,6 +561,49 @@ def plan(google, origin, destination, route, stations, rules):
             return [usable[i] for i in path[1:-1]], [known[leg] for leg in legs]
         with ThreadPoolExecutor(6) as pool:
             known.update(zip(new, pool.map(check, new)))
+
+
+class Trip:
+    def __init__(self, route, stations):
+        self.route, self.stations, self.known = route, stations, {}
+        self.loaded = datetime.now()
+
+
+class Trips:
+    """Recent trips, so changing the date or leg lengths needs no new searches.
+
+    In memory only, and only briefly: Google's terms don't allow keeping station
+    details.
+    """
+
+    def __init__(self, seconds=TRIP_SECONDS):
+        self.seconds = seconds
+        self.trips = {}
+        self.lock = threading.Lock()
+
+    def load(self, google, origin, destination, via=(), max_off=2, refresh=False):
+        """(trip, whether it was already in memory)"""
+        key = (*(" ".join(p.lower().split()) for p in (origin, destination, *via)), max_off)
+        with self.lock:
+            trip = self.trips.get(key)
+        if trip and not refresh:
+            return trip, True
+        route = google.route(origin, destination, via)
+        trip = Trip(route, find_stations(google, route, max_off))
+        with self.lock:
+            self.trips.pop(key, None)
+            self.trips[key] = trip
+            while len(self.trips) > TRIP_COUNT:
+                del self.trips[next(iter(self.trips))]
+        timer = threading.Timer(self.seconds, self.forget, (key, trip))
+        timer.daemon = True
+        timer.start()
+        return trip, False
+
+    def forget(self, key, trip):
+        with self.lock:
+            if self.trips.get(key) is trip:
+                del self.trips[key]
 
 
 def stretches(stations, route, rules):
@@ -670,7 +756,8 @@ TOOL = {
         "memory. Returns each stop's leg miles, street address, rating, 24-hour status and "
         "warnings (over the leg limit, mandatory top-off, closed, premium not listed), plus a "
         "Google Maps link. Call it once per riding day; each call uses about 7 paid Google "
-        "searches per 100 miles. Keep every warning when reporting the plan."),
+        "searches per 100 miles. Planning the same places again within an hour, with another "
+        "date or leg lengths, uses none. Keep every warning when reporting the plan."),
     "inputSchema": {
         "type": "object",
         "properties": {
@@ -684,6 +771,8 @@ TOOL = {
             "min_leg": {"type": "number", "description": "Miles, default 70"},
             "target_leg": {"type": "number", "description": "Miles, default 100"},
             "max_leg": {"type": "number", "description": "Hard limit in miles, default 115"},
+            "refresh": {"type": "boolean",
+                        "description": "Search again instead of reusing recent stations"},
         },
         "required": ["origin", "destination"],
     },
@@ -716,18 +805,17 @@ def read_args(args):
 class Server:
     """A minimal MCP server over stdio: one JSON message per line."""
 
-    def __init__(self, connect=lambda limit: Google(get_key(), limit)):
+    def __init__(self, connect=lambda limit: Google(get_key(), limit, Usage())):
         self.connect = connect
+        self.trips = Trips()
         self.left = MCP_SEARCH_LIMIT
 
     def call(self, args):
         origin, destination, via, rules = read_args(args)
-        if self.left <= 0:
-            raise FuelError(f"This session has used its {MCP_SEARCH_LIMIT} station searches. "
-                            "Restart the server to continue.")
         google = self.connect(min(100, self.left))
         try:
-            return run_plan(google, origin, destination, via, rules)[0]
+            return run_plan(google, origin, destination, via, rules, trips=self.trips,
+                            refresh=args.get("refresh") is True)[0]
         finally:
             self.left -= google.searches
 
@@ -778,13 +866,21 @@ class Server:
                 out.flush()
 
 
-def run_plan(google, origin, destination, via, rules, max_off=2):
+def usage_text(google, reused=False):
+    text = ("Reused this trip's stations: no new searches." if reused
+            else f"{google.searches} station searches used.")
+    if google.usage:
+        text += f" About {google.usage.month():,} of {FREE_SEARCHES:,} free ones this month."
+    return text
+
+
+def run_plan(google, origin, destination, via, rules, max_off=2, trips=None, refresh=False):
     """(plan as text, whether every leg is within the limit)"""
-    route = google.route(origin, destination, via)
-    stations = find_stations(google, route, max_off)
-    stops, legs = plan(google, origin, destination, route, stations, rules)
-    return (plan_text(origin, destination, route, stations, stops, legs, rules),
-            max(legs) <= rules.high)
+    trip, reused = (trips or Trips()).load(google, origin, destination, via, max_off, refresh)
+    stops, legs = plan(google, origin, destination, trip.route, trip.stations, rules,
+                       trip.known)
+    text = plan_text(origin, destination, trip.route, trip.stations, stops, legs, rules)
+    return f"{text}\n{usage_text(google, reused)}", max(legs) <= rules.high
 
 
 def main():
@@ -817,7 +913,7 @@ def main():
         parser.error("--depart needs --date")
     try:
         rules = Rules(*args.legs, day=args.date, depart=args.depart)
-        google = Google(get_key(), args.max_requests)
+        google = Google(get_key(), args.max_requests, Usage())
         if not (args.all or args.inspect):
             text, safe = run_plan(google, args.origin, args.destination, args.via, rules,
                                   args.max_off)
@@ -837,6 +933,7 @@ def main():
         print(f"hours known: {sum(s['open_24h'] is not None for s in unique)} of {len(unique)}")
         return
     print(list_text(route, stations, google.searches))
+    print(usage_text(google))
 
 
 if __name__ == "__main__":

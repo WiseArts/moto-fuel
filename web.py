@@ -13,18 +13,21 @@ PAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "page.html")
 MAX_BODY = 20_000
 
 
-def plan_data(google, origin, destination, via, rules):
+def plan_data(google, origin, destination, via, rules, trips, refresh=False):
     """Everything the page draws. 'mile' is the position on the route."""
-    route = google.route(origin, destination, via)
-    stations = fuel.find_stations(google, route, 2)
-    stops, legs = fuel.plan(google, origin, destination, route, stations, rules)
+    trip, reused = trips.load(google, origin, destination, via, refresh=refresh)
+    route, stations = trip.route, trip.stations
+    stops, legs = fuel.plan(google, origin, destination, route, stations, rules, trip.known)
     bare = fuel.stretches(stations, route, rules)
     notes = fuel.flags(stops, legs, bare, route, rules)
     fields = ("mile", "name", "address", "rating", "reviews", "open_24h", "premium")
 
+    def clock(at):
+        return f"{at.hour % 12 or 12}:{at:%M %p}"
+
     def arrive(i):
         at = rules.arrival(sum(legs[:i + 1]), i)
-        return f"{at:%a} {at.hour % 12 or 12}:{at:%M %p}" if at else None
+        return f"{at:%a} {clock(at)}" if at else None
 
     return {
         "origin": origin, "destination": destination,
@@ -36,6 +39,7 @@ def plan_data(google, origin, destination, via, rules):
         "stretches": [{"miles": n, "from": a, "to": b, "dry": n >= fuel.DRY_MILES}
                       for n, a, b in bare],
         "stations": [{f: s[f] for f in fields} for s in stations if not s["doubt"]],
+        "reused": reused, "loaded": clock(trip.loaded), "searches": google.searches,
         "links": fuel.map_links(origin, destination, route, stops),
     }
 
@@ -43,23 +47,26 @@ def plan_data(google, origin, destination, via, rules):
 class Planner:
     """Runs one plan at a time and keeps count of paid searches."""
 
-    def __init__(self, connect=lambda limit: fuel.Google(fuel.get_key(), limit)):
-        self.connect = connect
+    def __init__(self, connect=None, usage=None):
+        self.usage = usage or fuel.Usage()
+        self.connect = connect or (
+            lambda limit: fuel.Google(fuel.get_key(), limit, self.usage))
+        self.trips = fuel.Trips()
         self.left = fuel.MCP_SEARCH_LIMIT
         self.lock = threading.Lock()
 
     def plan(self, args):
         origin, destination, via, rules = fuel.read_args(args)
         with self.lock:
-            if self.left <= 0:
-                raise fuel.FuelError(
-                    f"This run has used its {fuel.MCP_SEARCH_LIMIT} station searches. "
-                    "Stop and start the page to continue.")
             google = self.connect(min(100, self.left))
             try:
-                return plan_data(google, origin, destination, via, rules)
+                return {**plan_data(google, origin, destination, via, rules, self.trips,
+                                    args.get("refresh") is True), "usage": self.used()}
             finally:
                 self.left -= google.searches
+
+    def used(self):
+        return {"month": self.usage.month(), "free": fuel.FREE_SEARCHES}
 
 
 def handler(planner):
@@ -92,6 +99,8 @@ def handler(planner):
             elif self.path == "/":
                 with open(PAGE, "rb") as page:
                     self.reply(200, page.read(), "text/html")
+            elif self.path == "/usage":
+                self.reply(200, planner.used())
             else:
                 self.reply(404, {"error": "Not found."})
 
