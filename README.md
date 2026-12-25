@@ -130,14 +130,16 @@ you enter are sent to Google. Not affiliated with Google.
 1. **Lunch stop:** a good sit-down place near a fuel stop, open when you get there.
 2. **Overnight stops:** split a trip into days, with well-reviewed small-town hotels
    near dinner and fuel.
-3. **Branding and design:** a name, logo and colors that fit a full trip planner, and
+3. **Riding outside the US:** kilometers, local fuel grades, and station checks that
+   work in more countries.
+4. **Branding and design:** a name, logo and colors that fit a full trip planner, and
    a more polished page.
-4. **Swap a stop:** click another station on the strip and see the legs update.
-5. **Worth a stop:** attractions and roadside oddities near the route, with fuel
+5. **Swap a stop:** click another station on the strip and see the legs update.
+6. **Worth a stop:** attractions and roadside oddities near the route, with fuel
    replanned around your picks.
-6. **Map view:** the same plan on a Google map.
-7. **Better arrival times:** time zones.
-8. **Easier sharing:** a simpler way for friends to use it, without the terminal or a
+7. **Map view:** the same plan on a Google map.
+8. **Better arrival times:** time zones.
+9. **Easier sharing:** a simpler way for friends to use it, without the terminal or a
    Google key of their own.
 
 Maybe later: GPX export using OpenStreetMap stations.
