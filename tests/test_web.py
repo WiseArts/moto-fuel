@@ -12,7 +12,9 @@ import web
 
 class Trip(FakeGoogle):
     def route(self, origin, destination, via=()):
-        return fuel.Route(north(200), 200)
+        route = fuel.Route(north(200), 200)
+        route.via = [(float(v), {"address": v}) for v in via]
+        return route
 
 
 class WebTests(unittest.TestCase):
@@ -54,8 +56,8 @@ class WebTests(unittest.TestCase):
                                        "date": "", "depart": "", "max_leg": "115"})
         plan = json.loads(body)
         self.assertEqual((status, plan["safe"]), (200, True))
-        self.assertEqual([s["name"] for s in plan["stops"]], ["Good Gas"])
-        self.assertAlmostEqual(sum(plan["legs"]), 200, places=1)
+        self.assertEqual([s["name"] for s in plan["days"][0]["stops"]], ["Good Gas"])
+        self.assertAlmostEqual(sum(plan["days"][0]["legs"]), 200, places=1)
         self.assertLess(self.planner.left, fuel.MCP_SEARCH_LIMIT)
 
     def test_replan_is_free_even_when_searches_run_out(self):
@@ -73,15 +75,25 @@ class WebTests(unittest.TestCase):
     def test_lunch(self):
         trip = {"origin": "0", "destination": "200", "date": "2027-06-05", "depart": "10:00",
                 "lunch": "12:00"}
-        lunch = json.loads(self.send(body=trip)[1])["lunch"]
+        [day] = json.loads(self.send(body=trip)[1])["days"]
+        lunch = day["lunch"]
         self.assertEqual([c["name"] for c in lunch["choices"]], ["Diner", "Grill"])
         self.assertEqual([c["chosen"] for c in lunch["choices"]], [True, False])
-        self.assertEqual((lunch["after"], lunch["choices"][0]["stop"]), (1, 1))
-        other = json.loads(self.send(body={**trip, "lunch_pick": 2})[1])
-        self.assertTrue(other["lunch"]["choices"][1]["chosen"])
+        self.assertEqual((day["extras"][0]["after"], lunch["choices"][0]["stop"]), (1, 1))
+        other = json.loads(self.send(body={**trip, "lunch_pick": [2]})[1])
+        self.assertTrue(other["days"][0]["lunch"]["choices"][1]["chosen"])
         self.assertEqual(other["searches"], 0)
         plain = json.loads(self.send(body={"origin": "0", "destination": "200"})[1])
-        self.assertEqual(plain["lunch"]["choices"], [])
+        self.assertEqual(plain["days"][0]["lunch"]["choices"], [])
+
+    def test_own_stop_and_stay(self):
+        trip = {"origin": "0", "destination": "200", "via": [
+            {"place": "50", "minutes": 20, "overnight": False},
+            {"place": "110", "minutes": 0, "overnight": True}]}
+        first, second = json.loads(self.send(body=trip)[1])["days"]
+        self.assertEqual((first["overnight"], first["end_name"]), (True, "110"))
+        self.assertEqual([(e["place"], e["minutes"]) for e in first["extras"]], [("50", 20)])
+        self.assertEqual((second["day"], second["title"]), ("Day 2", "110 to 200"))
 
     def test_errors_are_readable(self):
         status, body = self.send(body={"origin": "0"})

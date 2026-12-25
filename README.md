@@ -15,6 +15,8 @@ Put in the details that matter for your ride:
 - travel day and time
 - your ideal miles per leg, plus a min and max
 - when you'd like to stop for lunch, if you want one planned
+- how far you like to ride in a day, for trips with overnight stops
+- your own stops and places to stay, like a friend's house or a rental
 
 It pulls in Google Maps data, checks the gas stations and distances along the way, and
 picks fuel stops that fit your ride. If a stretch is too long for your tank, you'll know
@@ -57,13 +59,15 @@ Your key stays on your computer and is sent only to Google.
 
 This opens a page on your own computer. Enter a trip to see its stops, legs, and
 dry stretches on a strip drawn to scale. Only your computer can open the page, and
-it stops making station searches after 300 until you restart it.
+it stops making searches after 300 until you restart it.
 
 ### Command line
 
     python3 fuel.py "Fallon, NV" "Delta, UT"
     python3 fuel.py "Fallon, NV" "Delta, UT" --date 2027-06-05 --depart 06:00
     python3 fuel.py "Fallon, NV" "Delta, UT" --via "Eureka, NV"
+    python3 fuel.py "Fallon, NV" "Denver, CO" --day-miles 400
+    python3 fuel.py "Fallon, NV" "Denver, CO" --stop 45 "Ely, NV" --sleep "Moab, UT"
     python3 fuel.py "Fallon, NV" "Delta, UT" --all   # every station
 
 - `--legs MIN TARGET MAX`: leg lengths in miles (default 70 100 115). **Set MAX for
@@ -72,9 +76,15 @@ it stops making station searches after 300 until you restart it.
   time and an hour after.
 - `--lunch 12:00`: finds a sit-down lunch near where you'll be (needs `--date` and
   `--depart`). `--lunch-pick 2` plans around the second choice instead.
+- `--day-miles 400`: splits the trip into days of about that length and suggests hotels.
+  `--hotel-pick 1,2` uses the second choice on the second night. `--lunch-pick` takes a
+  list too, one number per day.
+- `--via PLACE` passes through a place, `--stop MINUTES PLACE` spends time there, and
+  `--sleep PLACE` ends the day there. List them in the order you'll reach them, up to 10
+  in all.
 - `--max-off`: how far from the route to look, in miles (default 2).
 - `--max-requests`: stops a run before it makes more searches than this
-  (default 100).
+  (default 200).
 - `--inspect`: prints one raw station, to see what Google returns.
 
 The exit code is 2 when a leg is over MAX.
@@ -86,7 +96,7 @@ The exit code is 2 when a leg is over MAX.
     claude mcp add --scope user moto-fuel -- python3 /full/path/to/fuel.py --mcp
 
 Other apps take the same command in their MCP settings. A server run stops after
-300 station searches, so a looping agent can't run up a bill.
+300 searches, so a looping agent can't run up a bill.
 
 ## How it chooses
 
@@ -109,13 +119,31 @@ reviews. It prefers places within a mile of a fuel stop, at 4.2+ stars. You get 
 three choices. Later arrival times allow 50 minutes for the meal, and the detour counts
 toward your leg limit.
 
+### Overnight stops
+
+Set your miles per day and the trip is split into days, each ending at a hotel. A last
+day can run 10% long, so you don't stop just short of home. Hotels come from the last 50
+miles or so of each day's ride. They need 4+ stars, 50+ reviews and an open gas station
+within 3 miles; 4.2+ stars, 100+ reviews and dinner within half a mile rank higher. You
+get up to three, in different towns where possible, with the address, phone and a link to
+read reviews. **It's a shortlist:** the tool doesn't know prices, vacancies or town size,
+and doesn't read the reviews.
+
+Staying somewhere of your own? Add it as an overnight stay and the day ends there, with
+no hotel search for that night. You can mix both.
+
+Each evening ends with a fill-up near your bed. The miles from that station to bed count
+toward the next morning's first leg. If there's no gas near your own place, the plan says
+so and starts the next day with those miles already on the tank.
+
 ## Cost
 
 Changing the date, departure time or leg lengths of a trip you just planned is free:
 the page and the MCP tool keep its stations in memory for up to an hour. They're never
 saved to disk, and closing the app clears them. "Refresh stations" searches again.
 
-Lunch usually adds 5 to 10 restaurant searches. Google counts those separately, with
+Lunch usually adds 5 to 10 searches a day, and a hotel search 10 to 20 a night (your own
+places to stay add none). Google counts food and hotels separately from stations, with
 their own 1,000 free a month, then $35 per 1,000.
 
 The tool counts its searches each month and shows the total. The count is kept in
@@ -135,7 +163,8 @@ their own free 10,000. Check
 - Many stations have no premium data. "Not listed" doesn't mean it isn't sold.
 - Google only knows holiday hours for the next 7 days.
 - Arrival times assume 65 mph and 18 minutes per fuel stop, in the starting point's
-  time zone. The only meal they allow for is a planned lunch.
+  time zone. The only extra time they allow for is a planned lunch and your own stops.
+- Every day starts at the same time. For a rest day, plan the trip in two parts.
 - Google returns only a sample of stations for each search. The tool uses short
   searches and searches long gaps again, but could still miss one.
 - **No GPX export.** Google's terms don't allow exporting its station details or
@@ -149,18 +178,16 @@ you enter are sent to Google. Not affiliated with Google.
 
 ## Roadmap
 
-1. **Overnight stops:** split a trip into days, with well-reviewed small-town hotels
-   near dinner and fuel.
-2. **Riding outside the US:** kilometers, local fuel grades, and station checks that
+1. **Riding outside the US:** kilometers, local fuel grades, and station checks that
    work in more countries.
-3. **Branding and design:** a name, logo and colors that fit a full trip planner, and
+2. **Branding and design:** a name, logo and colors that fit a full trip planner, and
    a more polished page.
-4. **Swap a stop:** click another station on the strip and see the legs update.
-5. **Worth a stop:** attractions and roadside oddities near the route, with fuel
+3. **Swap a stop:** click another station on the strip and see the legs update.
+4. **Worth a stop:** attractions and roadside oddities near the route, with fuel
    replanned around your picks.
-6. **Map view:** the same plan on a Google map.
-7. **Better arrival times:** time zones.
-8. **Easier sharing:** a simpler way for friends to use it, without the terminal or a
+5. **Map view:** the same plan on a Google map.
+6. **Better arrival times:** time zones.
+7. **Easier sharing:** a simpler way for friends to use it, without the terminal or a
    Google key of their own.
 
 Maybe later: GPX export using OpenStreetMap stations.

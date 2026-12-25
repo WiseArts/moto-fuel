@@ -46,8 +46,9 @@ class FakeGoogle(fuel.Google):
     def post(self, url, body, fields):
         line = fuel.decode(body["searchAlongRouteParameters"]["polyline"]["encodedPolyline"])
         low, high = min(p[0] for p in line), max(p[0] for p in line)
-        food = body["includedType"] == "restaurant"
-        hits = [p for p in self.places if ("restaurant" in p.get("types", [])) == food
+        kinds = {"restaurant": "restaurant", "lodging": "hotel", "gas_station": None}
+        wanted = kinds[body["includedType"]]
+        hits = [p for p in self.places if p.get("types", [None])[0] == wanted
                 if low - 1e-4 <= p["location"]["latitude"] <= high + 1e-4][:self.SAMPLE]
         at = int(body.get("pageToken", 0))
         page = {"places": hits[at:at + 20]}
@@ -462,6 +463,158 @@ class LunchTests(unittest.TestCase):
         self.assertIn("+St", text[text.index("https://"):])
 
 
+def inn(pid, mile, off=0.1, town=None, **changes):
+    return place(pid, mile, off, **{
+        "types": ["hotel"], "rating": 4.5, "userRatingCount": 600,
+        "nationalPhoneNumber": "(555) 010-0000",
+        "formattedAddress": f"1 {pid} St, {town or pid}, NV 89000, USA", **changes})
+
+
+class LongGoogle(DetourGoogle):
+    """A 1,000-mile road. Via places are typed as their mile number."""
+
+    LONG = 1000
+
+    def route(self, origin, destination, via=()):
+        route = fuel.Route(north(self.LONG), self.LONG)
+        route.via = [(float(v), {"address": v}) for v in via]
+        return route
+
+    def leg_miles(self, start, end, via=()):
+        return CountedGoogle.leg_miles(self, start, end)
+
+
+class DayTests(unittest.TestCase):
+    gas = [place(f"s{m}", m, **GOOD) for m in range(10, 1000, 10)]
+
+    def go(self, places=(), via=(), gas=None, trips=None, **rules):
+        self.google = LongGoogle((self.gas if gas is None else gas) + list(places), 200)
+        self.trip, _ = (trips or fuel.Trips()).load(self.google, "0", "1000", via)
+        self.rules = fuel.Rules(**{"day": date(2027, 6, 4), "depart": time(8), **rules})
+        return fuel.plan_days(self.google, "0", "1000", self.rules, self.trip)
+
+    def beds(self, days):
+        return [d.stay["name"] for d in days if d.stay]
+
+    def check(self, days):
+        """Every mile is ridden once, and no tank runs past the limit, nights included."""
+        self.assertAlmostEqual(sum(d.trip.route.miles for d in days), 1000, places=3)
+        tank = 0
+        for d in days:
+            for i, leg in enumerate(d.legs):
+                tank += leg
+                self.assertLessEqual(tank, 115.01)
+                if i < len(d.stops):
+                    tank = 0
+        self.assertTrue(all(d.safe for d in days))
+
+    def test_splits_into_days_that_end_at_hotels_with_a_full_tank(self):
+        days = self.go([inn("A", 391), inn("B", 790)], day_miles=400)
+        self.assertEqual(self.beds(days), ["A", "B"])
+        self.check(days)
+        self.assertEqual([d.rules.day.day for d in days], [4, 5, 6])
+        for d in days[:2]:
+            self.assertIn("fill up for tomorrow", d.flags[-2])
+            self.assertLessEqual(abs(d.stops[-1]["mile"] - d.trip.route.miles), 3)
+        self.assertAlmostEqual(days[1].rules.used, 1, places=1)
+        self.assertEqual(days[1].arrival(0).date(), date(2027, 6, 5))
+
+    def test_a_short_trip_or_no_day_length_stays_one_day(self):
+        self.assertEqual(len(self.go()), 1)
+        self.assertEqual(len(self.go(day_miles=950)), 1)
+        self.assertEqual(self.google.meal_searches, 0)
+
+    def test_hotel_shortlist(self):
+        gas = [s for s in self.gas if s["id"] != "s380"]
+        days = self.go([
+            inn("Good", 400, town="X"), inn("Good too", 401, town="X"),
+            inn("Next town", 370), inn("Poor", 399, rating=3.2), inn("New", 398, userRatingCount=9),
+            inn("Tents", 400, types=["campground"]), inn("No gas", 380),
+            inn("B", 790)], day_miles=400, gas=gas)
+        self.assertEqual([h["name"] for h in days[0].hotels], ["Good", "Next town", "Good too"])
+
+    def test_prefers_dinner_in_walking_distance_that_is_open(self):
+        places = [inn("Plain", 400), inn("Fed", 390), inn("B", 790), cafe("Diner", 390.2),
+                  cafe("Lunch only", 400.1, **weekly(range(7), 7, 14))]
+        first = self.go(places, day_miles=400)[0]
+        self.assertEqual(self.beds([first]), ["Fed"])
+        self.assertEqual(first.stay["dinner"]["name"], "Diner")
+        self.assertIsNone(first.hotels[1]["dinner"])
+
+    def test_picking_another_hotel_moves_the_next_day(self):
+        places, trips = [inn("A", 391), inn("A2", 380, rating=4.3), inn("B", 790)], fuel.Trips()
+        self.go(places, trips=trips, day_miles=400)
+        days = self.go(places, trips=trips, day_miles=400, hotel_pick=[2])
+        self.assertEqual(self.beds(days), ["A2", "B"])
+        self.assertAlmostEqual(days[1].trip.start, 380, places=1)
+        # The next night's search area moves a little; the stations are all reused.
+        self.assertEqual(self.google.searches, self.google.meal_searches)
+        self.assertLessEqual(self.google.searches, 3)
+        self.check(days)
+
+    def test_no_hotel_is_a_clear_error(self):
+        with self.assertRaisesRegex(fuel.FuelError, "end of day 2"):
+            self.go([inn("A", 391)], day_miles=400)
+
+    def test_own_stay_needs_no_hotel_search(self):
+        days = self.go(via=["333"], visits=[(0, True)])
+        self.assertEqual(self.beds(days), ["333"])
+        self.assertEqual(len(days), 2)
+        self.assertEqual(self.google.meal_searches, 0)
+        self.check(days)
+        self.assertEqual(days[0].stops[-1]["id"], "s330")
+        self.assertAlmostEqual(days[1].rules.used, 3, places=1)
+
+    def test_own_stay_mixes_with_hotels(self):
+        days = self.go([inn("A", 391), inn("B", 900)], via=["520"], visits=[(0, True)],
+                       day_miles=400)
+        self.assertEqual(self.beds(days), ["A", "520", "B"])
+        self.check(days)
+
+    def test_own_stay_far_from_gas_counts_the_miles_on_the_tank(self):
+        gas = [s for s in self.gas if not 320 <= int(s["id"][1:]) <= 380]
+        days = self.go(via=["330"], visits=[(0, True)], gas=gas)
+        self.assertEqual(days[0].stops[-1]["id"], "s310")
+        self.assertAlmostEqual(days[1].rules.used, 20, places=1)
+        self.check(days)
+        gas = [s for s in self.gas if not 300 <= int(s["id"][1:]) <= 380]
+        days = self.go(via=["330"], visits=[(0, True)], gas=gas)
+        self.assertIn("no gas within 25", str(days[0].flags[-1]))
+        self.assertAlmostEqual(days[1].rules.used, days[0].legs[-1], places=1)
+        self.assertGreater(days[1].rules.used, 39)
+
+    def test_unsafe_when_the_tank_cant_reach_across_the_night(self):
+        gas = [s for s in self.gas if not 300 <= int(s["id"][1:]) <= 420]
+        days = self.go(via=["360"], visits=[(0, True)], gas=gas)
+        self.assertFalse(days[1].safe)
+        self.assertIn("OVER 115 MILES", days[1].flags[0])
+
+    def test_own_stop_takes_time_and_keeps_its_place(self):
+        plain = self.go(via=["250"])[0]
+        made = self.go(via=["250"], visits=[(45, False)])[0]
+        self.assertEqual((made.arrival(0), plain.arrival(9)), (plain.arrival(0), plain.arrival(9)))
+        self.assertEqual((made.arrival(len(made.stops)) - plain.arrival(len(plain.stops))).seconds,
+                         45 * 60)
+        [stop] = made.extras()
+        self.assertEqual((stop["place"], stop["minutes"]), ("250", 45))
+        self.assertEqual(stop["arrive"], plain.extras()[0]["arrive"])
+
+    def test_stays_in_the_same_place_are_refused(self):
+        for via in (["500", "500"], ["0"], ["1000"]):
+            with self.assertRaisesRegex(fuel.FuelError, "overnight stay"):
+                self.go(via=via, visits=[(0, True)] * len(via))
+
+    def test_text(self):
+        google = LongGoogle(self.gas + [inn("A", 391), inn("A2", 380, rating=4.3), inn("B", 790)], 200)
+        text, safe = fuel.run_plan(google, "0", "1000", ["100"], fuel.Rules(
+            day=date(2027, 6, 4), depart=time(8), day_miles=400, visits=[(20, False)]))
+        self.assertTrue(safe)
+        for words in ("Day 1, Fri Jun 4: 0 to A", "Day 3, Sun Jun 6: B to 1000", "HOTEL: A, ",
+                      "(555) 010-0000", "STOP: 100", "Other hotel choices", "before booking"):
+            self.assertIn(words, text)
+        self.assertEqual(text.count("Data: Google Maps"), 1)
+
+
 class McpTests(unittest.TestCase):
     def talk(self, *messages, places=()):
         class Trip(FakeGoogle):
@@ -509,6 +662,11 @@ class McpTests(unittest.TestCase):
                     {"origin": "0", "destination": "200", "depart": "06:00"},
                     {"origin": "0", "destination": "200", "lunch": "12:00"},
                     {"origin": "0", "destination": "200", "lunch_pick": 9},
+                    {"origin": "0", "destination": "200", "hotel_pick": [1, "x"]},
+                    {"origin": "0", "destination": "200", "miles_per_day": 20},
+                    {"origin": "0", "destination": "200", "via": "Reno"},
+                    {"origin": "0", "destination": "200", "via": [{"minutes": 5}]},
+                    {"origin": "0", "destination": "200", "via": [{"place": "x", "minutes": -1}]},
                     {"origin": "0", "destination": "200", "max_leg": 50}):
             [reply] = self.talk(self.ask(**bad))
             self.assertTrue(reply["result"]["isError"], bad)

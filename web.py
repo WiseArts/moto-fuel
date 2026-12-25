@@ -13,40 +13,57 @@ PAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "page.html")
 MAX_BODY = 20_000
 
 
-def plan_data(google, origin, destination, via, rules, trips, refresh=False):
-    """Everything the page draws. 'mile' is the position on the route."""
-    trip, reused = trips.load(google, origin, destination, via, refresh=refresh)
-    made = fuel.Plan(google, origin, destination, rules, trip, reused)
-    fields = ("mile", "name", "address", "rating", "reviews", "open_24h", "premium")
-    places = ("mile", "name", "address", "rating", "reviews", "kind", "off_route",
-              "hours_known", "fuel_miles")
+STATION = ("mile", "name", "address", "rating", "reviews", "open_24h", "premium")
+LUNCH = ("mile", "name", "address", "rating", "reviews", "kind", "off_route",
+         "hours_known", "fuel_miles")
+HOTEL = ("name", "address", "rating", "reviews", "phone", "link", "fuel_miles",
+         "dinner", "dinners")
 
-    def clock(at):
-        return f"{at.hour % 12 or 12}:{at:%M %p}"
 
-    def moment(at):
-        return f"{at:%a} {clock(at)}" if at else None
+def clock(at):
+    return f"{at.hour % 12 or 12}:{at:%M %p}"
 
-    meal = made.rules.meal
+
+def moment(at):
+    return f"{at:%a} {clock(at)}" if at else None
+
+
+def day_data(made):
+    """One day as the page draws it. 'mile' is the position on that day's route."""
+    meal, (day, ends) = made.rules.meal, made.title()
     return {
-        "origin": origin, "destination": destination,
-        "miles": trip.route.miles, "legs": made.legs, "limit": rules.high,
-        "safe": made.safe, "hours_checked": bool(rules.day),
-        "stops": [{**{f: s[f] for f in fields}, "arrive": moment(made.arrival(i)),
+        "day": day, "title": ends,
+        "end_name": made.stay["name"] if made.stay else made.destination,
+        "overnight": bool(made.stay), "used": made.rules.used,
+        "miles": made.trip.route.miles, "legs": made.legs, "safe": made.safe,
+        "stops": [{**{f: s[f] for f in STATION}, "arrive": moment(made.arrival(i)),
                    "flags": made.flags[i]} for i, s in enumerate(made.stops)],
         "end": {"arrive": moment(made.arrival(len(made.stops))), "flags": made.flags[-1]},
         "lunch": {
-            "choices": [{**{f: c[f] for f in places}, "stop": made.beside(c),
+            "choices": [{**{f: c[f] for f in LUNCH}, "stop": made.beside(c),
                          "chosen": c is meal} for c in made.lunches],
-            "after": made.meal_after() if meal else None,
-            "arrive": moment(made.meal_arrival()) if meal else None,
             "note": made.lunch_note},
+        "extras": [{**{f: row[f] for f in ("mile", "place", "minutes", "after")},
+                    "lunch": bool(row["meal"]), "arrive": moment(row["arrive"])}
+                   for row in made.extras()],
+        "hotels": [{**{f: h[f] for f in HOTEL}, "miles": h["mile"] - made.trip.start,
+                    "chosen": h is made.stay} for h in made.hotels],
         "stretches": [{"miles": n, "from": a, "to": b, "dry": n >= fuel.DRY_MILES}
                       for n, a, b in made.bare],
-        "stations": [{f: s[f] for f in fields} for s in trip.stations if not s["doubt"]],
-        "reused": reused, "loaded": clock(trip.loaded), "searches": google.searches,
+        "stations": [{f: s[f] for f in STATION} for s in made.trip.stations
+                     if not s["doubt"]],
         "links": made.links,
     }
+
+
+def plan_data(google, origin, destination, via, rules, trips, refresh=False):
+    """Everything the page draws."""
+    trip, reused = trips.load(google, origin, destination, via, refresh=refresh)
+    days = fuel.plan_days(google, origin, destination, rules, trip)
+    return {
+        "days": [day_data(made) for made in days], "limit": rules.high,
+        "safe": all(made.safe for made in days), "hours_checked": bool(rules.day),
+        "reused": reused, "loaded": clock(trip.loaded), "searches": google.searches}
 
 
 class Planner:
@@ -63,7 +80,7 @@ class Planner:
     def plan(self, args):
         origin, destination, via, rules = fuel.read_args(args)
         with self.lock:
-            google = self.connect(min(100, self.left))
+            google = self.connect(min(fuel.PLAN_SEARCH_LIMIT, self.left))
             try:
                 return {**plan_data(google, origin, destination, via, rules, self.trips,
                                     args.get("refresh") is True), "usage": self.used()}
