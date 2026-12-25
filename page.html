@@ -30,7 +30,7 @@ form { background: var(--panel); border-radius: 10px; padding: 18px;
   display: grid; gap: 14px; grid-template-columns: repeat(12, 1fr); }
 label, fieldset { font-size: .875rem; color: var(--soft); }
 label { display: block; }
-.w6 { grid-column: span 6; } .w4 { grid-column: span 4; }
+.w6 { grid-column: span 6; } .w5 { grid-column: span 5; } .w3 { grid-column: span 3; } .w4 { grid-column: span 4; }
 input, textarea { display: block; width: 100%; margin-top: 4px; padding: 9px 10px;
   font: inherit; font-size: 1rem; color: var(--ink); background: var(--field);
   border: 1px solid var(--line); border-radius: 6px; }
@@ -72,6 +72,12 @@ button:disabled { opacity: .6; cursor: progress; }
 .tick::before { content: ""; position: absolute; left: 3px; width: 2px; height: 100%;
   background: var(--soft); }
 .tick:hover::before { background: var(--focus); width: 4px; left: 2px; }
+.strip.fed { height: 186px; }
+.lunch { top: 150px; transform: translateX(-50%); background: var(--ink); color: var(--panel);
+  font-size: .8125rem; font-weight: 600; padding: 2px 10px; border-radius: 10px; }
+.lunch::before { content: ""; position: absolute; left: 50%; bottom: 100%; height: 60px;
+  border-left: 2px dashed var(--ink); }
+.choice { align-items: start; } .choice button { padding: 7px 14px; }
 .mark { top: 126px; font-size: .8125rem; color: var(--soft); transform: translateX(-50%);
   font-variant-numeric: tabular-nums; white-space: nowrap; }
 #near { padding: 0 18px; margin: 10px 0 0; font-size: .9375rem; color: var(--soft); min-height: 2.4em; }
@@ -95,7 +101,7 @@ table { border-collapse: collapse; margin-top: 10px; font-size: .9375rem; min-wi
 th, td { text-align: left; padding: 6px 12px 6px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
 .note { color: var(--soft); font-size: .9375rem; max-width: 70ch; }
 @media (max-width: 700px) {
-  .w6, .w4 { grid-column: 1 / -1; }
+  .w6, .w5, .w4, .w3 { grid-column: 1 / -1; }
   ol li { grid-template-columns: 28px 1fr auto; }
   ol .what { grid-column: 2 / -1; grid-row: 2; }
 }
@@ -107,10 +113,11 @@ th, td { text-align: left; padding: 6px 12px 6px 0; border-bottom: 1px solid var
 <form id="trip">
   <label class="w6">Start<input name="origin" required autocomplete="off"></label>
   <label class="w6">End<input name="destination" required autocomplete="off"></label>
-  <label class="w4">Pass through (optional, one per line)<textarea name="via" rows="1"></textarea></label>
-  <div class="w4 three">
+  <label class="w3">Pass through (optional, one per line)<textarea name="via" rows="1"></textarea></label>
+  <div class="w5 three">
     <label>Travel day<input name="date" type="date"></label>
     <label>Leave at<input name="depart" type="time"></label>
+    <label>Lunch at<input name="lunch" type="time"></label>
   </div>
   <fieldset class="w4" aria-label="Miles per leg">
     <div class="three">
@@ -145,20 +152,23 @@ function say(text, error) {
 
 function showUsed(usage) {
   document.getElementById("used").textContent =
-    `About ${usage.month.toLocaleString()} of ${usage.free.toLocaleString()} free searches used this month`;
+    `Free searches used this month: about ${usage.month.toLocaleString()} of ${usage.free.toLocaleString()} for stations, `
+    + `${usage.meals.toLocaleString()} of ${usage.free.toLocaleString()} for lunch`;
 }
 fetch("/usage").then(r => r.json()).then(showUsed).catch(() => {});
 
 form.addEventListener("submit", event => {
   event.preventDefault();
-  runPlan(false);
+  runPlan(false, 1);
 });
 
-async function runPlan(refresh) {
+async function runPlan(refresh, pick) {
   const data = Object.fromEntries(new FormData(form));
   data.via = data.via.split("\n").map(v => v.trim()).filter(Boolean);
   if (data.depart && !data.date) return say("Pick a travel day to use a departure time.", true);
+  if (data.lunch && !data.depart) return say("Add a travel day and departure time to plan lunch.", true);
   data.refresh = refresh;
+  data.lunch_pick = pick;
   button.disabled = true;
   result.replaceChildren();
   say("Finding stations and checking distances. A new trip takes about 10 seconds.");
@@ -169,7 +179,8 @@ async function runPlan(refresh) {
     if (!response.ok) throw new Error(made.error);
     draw(made);
     showUsed(made.usage);
-    say(made.reused ? `Reused stations from ${made.loaded}: no new searches.` : `Used ${made.searches} station searches.`);
+    const used = made.searches ? `Used ${made.searches} searches.` : "No new searches.";
+    say(made.reused ? `Reused stations from ${made.loaded}. ${used}` : used);
   } catch (error) {
     say(error instanceof TypeError ? "Can't reach moto-fuel. Is it still running?" : error.message, true);
   }
@@ -199,10 +210,21 @@ function strip(plan) {
     box.append(tick);
   }
   plan.stops.forEach((s, i) => box.append(place(make("div", "stop", String(i + 1)), s.mile)));
+  const meal = plan.lunch.choices.find(c => c.chosen);
+  if (meal) {
+    box.classList.add("fed");
+    box.append(place(make("div", "lunch", "Lunch"), meal.mile));
+  }
   const step = plan.miles > 250 ? 100 : plan.miles > 80 ? 50 : 10;
   for (let m = 0; m < plan.miles - step * .4; m += step) box.append(place(make("div", "mark", String(m)), m));
   box.append(place(make("div", "mark", round(plan.miles)), plan.miles));
   return box;
+}
+
+function lunchFacts(c) {
+  return [stars(c), c.kind, c.stop ? `${c.fuel_miles.toFixed(1)} mi from fuel stop ${c.stop}`
+    : `mile ${round(c.mile)}, ${c.off_route.toFixed(1)} mi off route`,
+    c.hours_known ? "" : "hours unknown"].filter(Boolean).join(", ");
 }
 
 function row(n, leg, name, address, facts, flags, arrive) {
@@ -212,7 +234,7 @@ function row(n, leg, name, address, facts, flags, arrive) {
   const bad = flags.filter(serious), mild = flags.filter(f => !serious(f));
   if (bad.length) what.append(make("div", "flags bad", bad.join(", ")));
   if (mild.length) what.append(make("div", "flags", mild.join(", ")));
-  return make("li", "", make("span", "n", n), make("span", "mi", `${round(leg)} mi`), what,
+  return make("li", "", make("span", "n", n), make("span", "mi", leg === null ? "" : `${round(leg)} mi`), what,
     make("span", "", arrive || ""));
 }
 
@@ -236,10 +258,27 @@ function draw(plan) {
   scroll.setAttribute("aria-label", "Route drawn to scale. The same stops are listed below.");
   result.append(scroll, near);
 
-  result.append(make("h2", "", "Stops"), make("ol", "",
-    ...plan.stops.map((s, i) => row(String(i + 1), plan.legs[i], s.name, s.address,
+  const rows = [...plan.stops.map((s, i) => row(String(i + 1), plan.legs[i], s.name, s.address,
       `${stars(s)}, ${hours(s)}`, s.flags, s.arrive)),
-    row("", plan.legs[count], plan.destination, "", "", plan.end.flags, plan.end.arrive)));
+    row("", plan.legs[count], plan.destination, "", "", plan.end.flags, plan.end.arrive)];
+  const lunch = plan.lunch, meal = lunch.choices.find(c => c.chosen);
+  if (meal) rows.splice(lunch.after, 0,
+    row("", null, `Lunch: ${meal.name}`, meal.address, lunchFacts(meal), [], lunch.arrive));
+  result.append(make("h2", "", "Stops"), make("ol", "", ...rows));
+
+  if (lunch.note) result.append(make("p", "note", lunch.note));
+  if (lunch.choices.length > 1) {
+    result.append(make("h2", "", "Other places for lunch"), make("ol", "",
+      ...lunch.choices.map((c, i) => {
+        if (c.chosen) return null;
+        const use = make("button", "", "Eat here instead");
+        use.type = "button";
+        use.addEventListener("click", () => runPlan(false, i + 1));
+        const item = row("", null, c.name, c.address, lunchFacts(c), [], use);
+        item.className = "choice";
+        return item;
+      })));
+  }
 
   const links = make("div", "links");
   plan.links.forEach((url, i) => {
@@ -250,15 +289,16 @@ function draw(plan) {
   const refresh = make("button", "", "Refresh stations");
   refresh.type = "button";
   refresh.title = "Runs the station searches again";
-  refresh.addEventListener("click", () => runPlan(true));
+  refresh.addEventListener("click", () => runPlan(true, 1));
   links.append(refresh);
   result.append(links);
 
   const body = make("tbody", "", ...plan.stations.map(s => make("tr", "", ...[round(s.mile),
     `${s.name}, ${s.address}`, stars(s), hours(s), s.premium].map(v => make("td", "", v)))));
-  result.append(make("p", "note", "Assumes a full tank at the start. Leg miles are Google's driving distances. "
+  result.append(make("p", "note", `Assumes a full tank at the start. Leg miles are Google's driving distances${meal ? ", including the lunch detour" : ""}. `
     + (plan.hours_checked ? "" : "Opening hours weren't checked: pick a travel day to check them. ")
-    + "Arrival times leave out meals and time zone changes. Data: Google Maps"),
+    + (meal ? "Arrival times allow 50 minutes for lunch but leave out time zone changes. "
+      : "Arrival times leave out meals and time zone changes. ") + "Data: Google Maps"),
     make("details", "", make("summary", "", `All ${plan.stations.length} usable stations`),
       make("div", "tablewrap", make("table", "", make("thead", "", make("tr", "",
         ...["Mile", "Station", "Rating", "Hours", "Premium"].map(h => make("th", "", h)))), body))));

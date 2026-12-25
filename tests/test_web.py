@@ -6,7 +6,7 @@ import threading
 import unittest
 from http.server import ThreadingHTTPServer
 
-from test_fuel import GOOD, FakeGoogle, fuel, north, place
+from test_fuel import GOOD, FakeGoogle, cafe, fuel, north, place
 import web
 
 
@@ -17,7 +17,7 @@ class Trip(FakeGoogle):
 
 class WebTests(unittest.TestCase):
     def setUp(self):
-        places = [place("Good Gas", 100, **GOOD)]
+        places = [place("Good Gas", 100, **GOOD), cafe("Diner", 100.4), cafe("Grill", 103)]
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         usage = fuel.Usage(os.path.join(folder.name, "usage.log"))
@@ -69,6 +69,19 @@ class WebTests(unittest.TestCase):
         status, body = self.send(body={**trip, "refresh": True})
         self.assertEqual(status, 400)
         self.assertIn("Restart", json.loads(body)["error"])
+
+    def test_lunch(self):
+        trip = {"origin": "0", "destination": "200", "date": "2027-06-05", "depart": "10:00",
+                "lunch": "12:00"}
+        lunch = json.loads(self.send(body=trip)[1])["lunch"]
+        self.assertEqual([c["name"] for c in lunch["choices"]], ["Diner", "Grill"])
+        self.assertEqual([c["chosen"] for c in lunch["choices"]], [True, False])
+        self.assertEqual((lunch["after"], lunch["choices"][0]["stop"]), (1, 1))
+        other = json.loads(self.send(body={**trip, "lunch_pick": 2})[1])
+        self.assertTrue(other["lunch"]["choices"][1]["chosen"])
+        self.assertEqual(other["searches"], 0)
+        plain = json.loads(self.send(body={"origin": "0", "destination": "200"})[1])
+        self.assertEqual(plain["lunch"]["choices"], [])
 
     def test_errors_are_readable(self):
         status, body = self.send(body={"origin": "0"})

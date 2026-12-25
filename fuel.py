@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Plan motorcycle fuel stops along a route, from real stations and distances."""
 import argparse
+import copy
 import json
 import math
 import os
@@ -26,6 +27,14 @@ STATION_FIELDS = ",".join(
         "rating", "userRatingCount", "regularOpeningHours", "currentOpeningHours",
         "fuelOptions")]
 )
+# No fuel fields here, which keeps these in a cheaper group with its own free searches.
+MEAL_FIELDS = ",".join(
+    ["nextPageToken"]
+    + ["places." + f for f in (
+        "id", "displayName", "formattedAddress", "location", "businessStatus", "rating",
+        "userRatingCount", "regularOpeningHours", "currentOpeningHours", "types",
+        "primaryTypeDisplayName")]
+)
 KEYCHAIN_SERVICE = "moto-fuel-google-key"
 METERS_PER_MILE = 1609.344
 EARTH_MILES = 3958.8
@@ -50,6 +59,15 @@ THIN_MILES = 25          # no usable station for this long: thin
 DRY_MILES = 50           # and for this long: dry, so top off before it
 GOOD_RATING = 4.2
 ENOUGH_REVIEWS = 20
+LUNCH_MINUTES = 50
+LUNCH_CELL = 10          # miles of route in one restaurant search
+LUNCH_WINDOW = 75        # most minutes a lunch place can be from the time asked for
+LUNCH_CHOICES = 3
+NEAR_FUEL = 1            # miles from a fuel stop that count as the same stop
+NOT_SIT_DOWN = {
+    "fast_food_restaurant", "meal_takeaway", "meal_delivery", "gas_station", "food_court",
+    "convenience_store", "grocery_store", "supermarket", "coffee_shop", "donut_shop",
+    "ice_cream_shop", "dessert_shop", "bakery", "sandwich_shop", "juice_shop", "lodging"}
 LINK_STOPS = 9           # most waypoints Google allows in one Maps link
 LINK_LENGTH = 2048       # and its most characters
 MCP_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
@@ -82,27 +100,29 @@ def get_key():
 class Usage:
     """Counts station searches by month. Holds no Google data.
 
-    Each line is 'YYYY-MM count'. Only ever appending keeps it right when the page,
-    the command line and an AI app run at once.
+    Each line is 'YYYY-MM count', plus 'meals' for restaurant searches, which Google
+    counts separately. Only ever appending keeps it right when the page, the command
+    line and an AI app run at once.
     """
 
     def __init__(self, path=USAGE_FILE):
         self.path = path
 
-    def add(self, count=1):
+    def add(self, count=1, kind=""):
         try:
             with open(self.path, "a") as log:
-                log.write(f"{date.today():%Y-%m} {count}\n")
+                log.write(f"{date.today():%Y-%m} {count} {kind}".rstrip() + "\n")
         except OSError:
             pass   # a missing count mustn't stop a plan
 
-    def month(self):
+    def month(self, kind=""):
         this, total = f"{date.today():%Y-%m}", 0
         try:
             with open(self.path) as log:
                 for line in log:
                     parts = line.split()
-                    if len(parts) == 2 and parts[0] == this and parts[1].isdigit():
+                    if (len(parts) in (2, 3) and parts[0] == this and parts[1].isdigit()
+                            and "".join(parts[2:]) == kind):
                         total += int(parts[1])
         except OSError:
             pass
@@ -110,13 +130,14 @@ class Usage:
 
 
 class Google:
-    """Makes the calls, and refuses to go past max_requests station searches."""
+    """Makes the calls, and refuses to go past max_requests searches."""
 
     def __init__(self, key, max_requests=100, usage=None):
         self.key = key
         self.usage = usage
         self.max_requests = max_requests
-        self.searches = 0
+        self.searches = 0        # all of them
+        self.meal_searches = 0
         self.lock = threading.Lock()
 
     def post(self, url, body, fields):
@@ -169,7 +190,14 @@ class Google:
 
     def stations(self, points):
         """Every result Google gives for one piece of route."""
-        body = {"textQuery": "gas station", "includedType": "gas_station",
+        return self.search(points, "gas station", "gas_station", STATION_FIELDS)
+
+    def meals(self, points):
+        """Every restaurant Google gives for one piece of route."""
+        return self.search(points, "restaurant", "restaurant", MEAL_FIELDS, "meals")
+
+    def search(self, points, text, kind, fields, count_as=""):
+        body = {"textQuery": text, "includedType": kind,
                 "strictTypeFiltering": True, "pageSize": 20,
                 "searchAlongRouteParameters":
                     {"polyline": {"encodedPolyline": encode(points)}}}
@@ -177,15 +205,16 @@ class Google:
         while True:
             with self.lock:
                 if self.max_requests <= 0:
-                    raise FuelError("This session has used all its station searches. "
+                    raise FuelError("This session has used all its searches. "
                                     "Restart moto-fuel to continue.")
                 if self.searches >= self.max_requests:
-                    raise FuelError(f"Stopped at {self.max_requests} station searches. "
+                    raise FuelError(f"Stopped at {self.max_requests} searches. "
                                     "Raise --max-requests to allow more.")
                 self.searches += 1
+                self.meal_searches += count_as == "meals"
                 if self.usage:
-                    self.usage.add()
-            page = self.post(SEARCH_URL, body, STATION_FIELDS)
+                    self.usage.add(kind=count_as)
+            page = self.post(SEARCH_URL, body, fields)
             found += page.get("places", [])
             token = page.get("nextPageToken")
             if not token:
@@ -455,17 +484,27 @@ def closed(place, day, arrive=None, today=None):
 # --- Choosing stops ---------------------------------------------------------
 
 class Rules:
-    def __init__(self, low=70, target=100, high=115, day=None, depart=None, today=None):
+    def __init__(self, low=70, target=100, high=115, day=None, depart=None, today=None,
+                 lunch=None, lunch_pick=1):
         if not 0 < low <= target <= high:
             raise FuelError("Leg lengths must go up: min, target, max.")
         self.low, self.target, self.high = low, target, high
         self.day, self.depart, self.today = day, depart, today
+        if lunch and not (day and depart):
+            raise FuelError("A lunch time needs a travel day and a departure time.")
+        if lunch_pick not in range(1, LUNCH_CHOICES + 1):
+            raise FuelError(f"Pick lunch 1 to {LUNCH_CHOICES}.")
+        self.lunch, self.lunch_pick = lunch, lunch_pick
+        self.meal = None   # the chosen place, once there is one
 
-    def arrival(self, mile, stops_before):
+    def arrival(self, mile, stops_before, marker=None):
+        """'marker' is the place on the route, when 'mile' is Google's running total."""
         if not (self.day and self.depart):
             return None
+        eaten = self.meal and (mile if marker is None else marker) > self.meal["mile"]
         return datetime.combine(self.day, self.depart) + timedelta(
-            hours=mile / MPH, minutes=stops_before * STOP_MINUTES)
+            hours=mile / MPH,
+            minutes=stops_before * STOP_MINUTES + (LUNCH_MINUTES if eaten else 0))
 
     def closed(self, station, stops_before):
         if not self.day:
@@ -543,21 +582,39 @@ def plan(google, origin, destination, route, stations, rules, known=None):
     """
     usable = [s for s in stations if not s["doubt"]]
     start, end, known = -1, len(usable), {} if known is None else known
+    meal = rules.meal
+    waypoints = list(route.via)
+    if meal:
+        waypoints = sorted([*waypoints, (meal["mile"], {"placeId": meal["id"]})],
+                           key=lambda point: point[0])
+
+    def ends(leg):
+        a, b = leg
+        return (0 if a == start else usable[a]["mile"],
+                route.miles if b == end else usable[b]["mile"])
+
+    def has_meal(leg):
+        low, high = ends(leg)
+        return bool(meal) and low <= meal["mile"] < high
+
+    # The leg with lunch in it includes the detour, so it's measured afresh.
+    everyday, known = known, {leg: far for leg, far in known.items() if not has_meal(leg)}
 
     def check(leg):
         a, b = leg
-        low = 0 if a == start else usable[a]["mile"]
-        high = route.miles if b == end else usable[b]["mile"]
+        low, high = ends(leg)
         return google.leg_miles(
             {"address": origin} if a == start else {"placeId": usable[a]["id"]},
             {"address": destination} if b == end else {"placeId": usable[b]["id"]},
-            [stop for mile, stop in route.via if low < mile < high])
+            [stop for mile, stop in waypoints
+             if low < mile < high or (has_meal(leg) and mile == low == meal["mile"])])
 
     while True:
         path = [start, *choose(usable, route.miles, rules, known), end]
         legs = list(zip(path, path[1:]))
         new = [leg for leg in legs if leg not in known]
         if not new:
+            everyday.update((leg, far) for leg, far in known.items() if not has_meal(leg))
             return [usable[i] for i in path[1:-1]], [known[leg] for leg in legs]
         with ThreadPoolExecutor(6) as pool:
             known.update(zip(new, pool.map(check, new)))
@@ -566,6 +623,7 @@ def plan(google, origin, destination, route, stations, rules, known=None):
 class Trip:
     def __init__(self, route, stations):
         self.route, self.stations, self.known = route, stations, {}
+        self.meals = {}   # restaurants found so far, by piece of route
         self.loaded = datetime.now()
 
 
@@ -604,6 +662,134 @@ class Trips:
         with self.lock:
             if self.trips.get(key) is trip:
                 del self.trips[key]
+
+
+# --- Lunch ------------------------------------------------------------------
+
+def stops_before(stops, mile):
+    return sum(s["mile"] < mile for s in stops)
+
+
+def lunch_mile(route, stops, rules, when):
+    """Where the rider is at lunchtime, or None if they aren't riding then."""
+    first = rules.arrival(0, 0)
+    last = rules.arrival(route.miles, len(stops))
+    if not first + timedelta(minutes=30) <= when <= last:
+        return None
+    return min(range(int(route.miles) + 1),
+               key=lambda m: abs(rules.arrival(m, stops_before(stops, m)) - when))
+
+
+def lunch_choices(google, trip, stops, rules):
+    """(best sit-down places near lunchtime, a note if there are none)"""
+    route = trip.route
+    when = datetime.combine(rules.day, rules.lunch)
+    middle = lunch_mile(route, stops, rules, when)
+    if middle is None:
+        return [], "Lunch time is outside your riding hours, so no places were searched."
+
+    def late(mile, count):
+        return abs((rules.arrival(mile, count) - when).total_seconds()) / 60
+
+    # Search around lunchtime, and around any fuel stop within an hour of it.
+    spans = [(middle - 10, middle + 10)]
+    spans += [(s["mile"] - 5, s["mile"] + 5) for n, s in enumerate(stops)
+              if late(s["mile"], n) <= 60]
+    cells = {cell for a, b in spans
+             for cell in range(int(max(0, a) // LUNCH_CELL),
+                               int(min(route.miles - 0.01, b) // LUNCH_CELL) + 1)}
+    new = [cell for cell in sorted(cells) if cell not in trip.meals]
+    with ThreadPoolExecutor(6) as pool:
+        trip.meals.update(zip(new, pool.map(
+            lambda cell: google.meals(route.cut(
+                cell * LUNCH_CELL, min(route.miles, (cell + 1) * LUNCH_CELL))), new)))
+
+    choices = []
+    for place in {p["id"]: p for cell in sorted(cells) for p in trip.meals[cell]}.values():
+        rating, reviews = place.get("rating") or 0, place.get("userRatingCount", 0)
+        if (place.get("businessStatus", "OPERATIONAL") != "OPERATIONAL"
+                or NOT_SIT_DOWN & set(place.get("types", []))
+                or rating < 4 or reviews < 30):
+            continue
+        fuel_miles, stop = min(
+            ((miles_between(where(place), where(s["raw"])), n) for n, s in enumerate(stops)),
+            default=(math.inf, 0))
+        for mile, off in route.passes(where(place), 2):
+            beside = fuel_miles <= NEAR_FUEL and abs(stops[stop]["mile"] - mile) < 5
+            if beside:   # fill up, then eat
+                mile = max(mile, stops[stop]["mile"])
+            count = stops_before(stops, mile) + (beside and stops[stop]["mile"] == mile)
+            wait = late(mile, count)
+            shut = closed(place, rules.day, rules.arrival(mile, count), rules.today)
+            if wait > LUNCH_WINDOW or shut:
+                continue
+            cost = wait / 15 + off + (0 if beside else 3) + (4.8 - rating) * 4
+            cost += (rating < GOOD_RATING or reviews < 100) * 3 + (shut is None) * 3
+            cost -= min(2, math.log10(reviews / 100)) if reviews > 100 else 0
+            choices.append((cost, {
+                "id": place["id"], "mile": mile, "off_route": off,
+                "name": place.get("displayName", {}).get("text", "(no name)"),
+                "address": place.get("formattedAddress", ""),
+                "kind": place.get("primaryTypeDisplayName", {}).get("text", ""),
+                "rating": rating, "reviews": reviews, "hours_known": shut is not None,
+                "fuel_miles": fuel_miles if beside else None,
+                "fuel_id": stops[stop]["id"] if beside else None}))
+    best = {}
+    for cost, choice in sorted(choices, key=lambda c: c[0]):
+        best.setdefault(choice["id"], choice)
+    if not best:
+        return [], (f"No well-rated sit-down place was found open near mile {middle} "
+                    "at lunchtime.")
+    return list(best.values())[:LUNCH_CHOICES], ""
+
+
+class Plan:
+    """A finished plan: stops, legs, and lunch if asked for."""
+
+    def __init__(self, google, origin, destination, rules, trip, reused):
+        self.origin, self.destination = origin, destination
+        self.trip, self.reused = trip, reused
+        self.rules = rules = copy.copy(rules)
+        self.lunches, self.lunch_note = [], ""
+
+        def choose_stops():
+            return plan(google, origin, destination, trip.route, trip.stations, rules,
+                        trip.known)
+        self.stops, self.legs = choose_stops()
+        if rules.lunch:
+            self.lunches, self.lunch_note = lunch_choices(google, trip, self.stops, rules)
+            if self.lunches:
+                rules.meal = self.lunches[min(rules.lunch_pick, len(self.lunches)) - 1]
+                # Eating moves later arrivals and adds a detour, so choose again.
+                self.stops, self.legs = choose_stops()
+                # New stops can shift lunch itself, so check its hours again.
+                raw = next(p for found in trip.meals.values() for p in found
+                           if p["id"] == rules.meal["id"])
+                if closed(raw, rules.day, self.meal_arrival(), rules.today):
+                    self.lunch_note = (f"{rules.meal['name']} looks closed when you'd get "
+                                       "there. Pick another place or lunch time.")
+        self.bare = stretches(trip.stations, trip.route, rules)
+        self.flags = flags(self.stops, self.legs, self.bare, trip.route, rules)
+        self.safe = max(self.legs) <= rules.high
+        self.links = map_links(origin, destination, trip.route, self.stops, rules.meal)
+
+    def arrival(self, i):
+        """When the rider reaches stop i, or the end."""
+        marker = self.stops[i]["mile"] if i < len(self.stops) else self.trip.route.miles
+        return self.rules.arrival(sum(self.legs[:i + 1]), i, marker)
+
+    def meal_after(self):
+        """How many fuel stops come before lunch."""
+        return sum(s["mile"] <= self.rules.meal["mile"] for s in self.stops)
+
+    def meal_arrival(self):
+        meal, count = self.rules.meal, self.meal_after()
+        return self.rules.arrival(meal["mile"], count)
+
+    def beside(self, choice):
+        """The number of the fuel stop a lunch place is next to, or None."""
+        ids = [s["id"] for s in self.stops]
+        return ids.index(choice["fuel_id"]) + 1 if choice["fuel_id"] in ids else None
 
 
 def stretches(stations, route, rules):
@@ -647,11 +833,14 @@ def flags(stops, legs, bare, route, rules):
 
 # --- Command line -----------------------------------------------------------
 
-def map_links(origin, destination, route, stops):
+def map_links(origin, destination, route, stops, meal=None):
     """Google Maps directions links through every stop, split to fit its limits."""
     points = [(s["mile"], s["address"], s["id"]) for s in stops]
+    if meal:   # after a fuel stop at the same mile, because sorting keeps this order
+        points.append((meal["mile"], meal["address"], meal["id"]))
     points += [(mile, stop["address"], "") for mile, stop in route.via]
-    points = [(origin, ""), *((a, i) for _, a, i in sorted(points)), (destination, "")]
+    points.sort(key=lambda point: point[0])
+    points = [(origin, ""), *((a, i) for _, a, i in points), (destination, "")]
 
     def link(part):
         query = {"api": 1, "travelmode": "driving",
@@ -677,51 +866,78 @@ def map_links(origin, destination, route, stops):
     return links
 
 
-def plan_text(origin, destination, route, stations, stops, legs, rules):
-    lines = []
+def lunch_text(made, choice):
+    stop = made.beside(choice)
+    facts = [f"{choice['rating']} stars ({choice['reviews']})", choice["kind"],
+             f"{choice['fuel_miles']:.1f} mi from fuel stop {stop}" if stop
+             else f"mile {choice['mile']:.0f}, {choice['off_route']:.1f} mi off route",
+             "" if choice["hours_known"] else "hours unknown"]
+    return " | ".join(f for f in facts if f)
+
+
+def plan_text(made):
+    lines, rules, stops, legs = [], made.rules, made.stops, made.legs
     say = lines.append
-    bare = stretches(stations, route, rules)
-    notes = flags(stops, legs, bare, route, rules)
+    pad = " " * 27
+
+    def clock(at):
+        return at.strftime("%a %H:%M") if at else "-"
+
+    def lunch_row(i):
+        if rules.meal and made.meal_after() == i:
+            say(f"{'':>2} {'':>6} {'':>5}  {clock(made.meal_arrival()):<9} "
+                f"LUNCH: {rules.meal['name']}, {rules.meal['address']}")
+            say(pad + lunch_text(made, rules.meal))
+
     mile = 0
     say(f"{'#':>2} {'Mile':>6} {'Leg':>5}  {'Arrive':<9} Stop")
     for i, leg in enumerate(legs):
+        lunch_row(i)
         mile += leg
-        at = rules.arrival(mile, i)
-        clock = at.strftime("%a %H:%M") if at else "-"
         last = i == len(stops)
-        name = destination if last else f"{stops[i]['name']}, {stops[i]['address']}"
-        say(f"{'' if last else i + 1:>2} {mile:6.0f} {leg:5.0f}  {clock:<9} {name}")
+        name = made.destination if last else f"{stops[i]['name']}, {stops[i]['address']}"
+        say(f"{'' if last else i + 1:>2} {mile:6.0f} {leg:5.0f}  "
+            f"{clock(made.arrival(i)):<9} {name}")
         detail = [] if last else [
             f"{stops[i]['rating']} stars ({stops[i]['reviews']})" if stops[i]["rating"]
             else "no rating",
             {True: "24h", False: "not 24h", None: "24h unknown"}[stops[i]["open_24h"]]]
-        if detail + notes[i]:
-            say(" " * 27 + " | ".join(detail + notes[i]))
+        if detail + made.flags[i]:
+            say(pad + " | ".join(detail + made.flags[i]))
     say(f"\n{sum(legs):.0f} miles, {len(stops)} fuel stops. Assumes a full tank at the "
-          "start. Leg miles are Google's driving distances.")
+        "start. Leg miles are Google's driving distances"
+        + (", including the lunch detour." if rules.meal else "."))
     if stops or legs[0] <= rules.high:
         say(f"You arrive with about {max(0, rules.high - legs[-1]):.0f} miles left before "
-              f"your {rules.high:g}-mile limit.")
-    for length, a, b in bare:
+            f"your {rules.high:g}-mile limit.")
+    others = [(n, c) for n, c in enumerate(made.lunches, 1) if c is not rules.meal]
+    if others:
+        say("Other lunch choices:")
+        for n, choice in others:
+            say(f"  {n}. {choice['name']}, {choice['address']} ({lunch_text(made, choice)})")
+    if made.lunch_note:
+        say(made.lunch_note)
+    for length, a, b in made.bare:
         kind = "Dry" if length >= DRY_MILES else "Thin"
         say(f"{kind} stretch: {length:.0f} miles, from mile {a:.0f} to {b:.0f}.")
-        for s in stations:
+        for s in made.trip.stations:
             if a < s["mile"] < b and s["doubt"]:
                 say(f"  Not counted, {s['doubt']}: {s['name']}, {s['address']} "
-                      f"(mile {s['mile']:.0f})")
+                    f"(mile {s['mile']:.0f})")
     if not rules.day:
         say("Opening hours weren't checked. Add --date (and --depart) to check them.")
     elif rules.depart:
-        say(f"Arrival times assume {MPH} mph and {STOP_MINUTES} minutes per fuel stop, "
-              "with no meals, in the starting point's time zone. After a zone change, "
-              "check hours yourself.")
-    links = map_links(origin, destination, route, stops)
-    for n, link in enumerate(links, 1):
-        say(f"\nGoogle Maps{f' part {n} of {len(links)}' if len(links) > 1 else ''}: {link}")
+        meals = f"{LUNCH_MINUTES} minutes for lunch" if rules.meal else "no meals"
+        say(f"Arrival times assume {MPH} mph, {STOP_MINUTES} minutes per fuel stop and "
+            f"{meals}, in the starting point's time zone. After a zone change, "
+            "check hours yourself.")
+    for n, link in enumerate(made.links, 1):
+        part = f" part {n} of {len(made.links)}" if len(made.links) > 1 else ""
+        say(f"\nGoogle Maps{part}: {link}")
     say("Data: Google Maps")
-    if max(legs) > rules.high:
+    if not made.safe:
         say(f"\nNOT SAFE AS PLANNED: a leg is over {rules.high:g} miles and no usable "
-              "station can split it. Change the route or carry fuel.")
+            "station can split it. Change the route or carry fuel.")
     return "\n".join(lines)
 
 
@@ -768,6 +984,12 @@ TOOL = {
             "date": {"type": "string", "description": "Travel day, YYYY-MM-DD"},
             "depart": {"type": "string",
                        "description": "Start time, 24-hour HH:MM. Needs date."},
+            "lunch": {"type": "string",
+                      "description": "When the rider wants to eat, 24-hour HH:MM. Finds "
+                                     "sit-down places. Needs date and depart."},
+            "lunch_pick": {"type": "integer", "minimum": 1, "maximum": LUNCH_CHOICES,
+                           "description": "Which of the lunch choices to plan around, "
+                                          "default 1"},
             "min_leg": {"type": "number", "description": "Miles, default 70"},
             "target_leg": {"type": "number", "description": "Miles, default 100"},
             "max_leg": {"type": "number", "description": "Hard limit in miles, default 115"},
@@ -795,11 +1017,14 @@ def read_args(args):
     try:
         day = date.fromisoformat(args["date"]) if args.get("date") else None
         depart = time.fromisoformat(args["depart"]) if args.get("depart") else None
+        lunch = time.fromisoformat(args["lunch"]) if args.get("lunch") else None
+        pick = int(args.get("lunch_pick") or 1)
         legs = [float(args.get(name) or usual) for name, usual in
                 (("min_leg", 70), ("target_leg", 100), ("max_leg", 115))]
     except (TypeError, ValueError) as err:
         raise FuelError(f"Bad value: {err}") from None
-    return args["origin"], args["destination"], via, Rules(*legs, day=day, depart=depart)
+    return args["origin"], args["destination"], via, Rules(
+        *legs, day=day, depart=depart, lunch=lunch, lunch_pick=pick)
 
 
 class Server:
@@ -867,20 +1092,24 @@ class Server:
 
 
 def usage_text(google, reused=False):
-    text = ("Reused this trip's stations: no new searches." if reused
-            else f"{google.searches} station searches used.")
+    stations = google.searches - google.meal_searches
+    text = ("Reused this trip's stations." if reused else f"{stations} station searches used.")
+    if google.meal_searches:
+        text += f" {google.meal_searches} restaurant searches used."
+    if reused and not google.searches:
+        text += " No new searches."
     if google.usage:
-        text += f" About {google.usage.month():,} of {FREE_SEARCHES:,} free ones this month."
+        text += (f" This month: about {google.usage.month():,} of {FREE_SEARCHES:,} free "
+                 f"station searches and {google.usage.month('meals'):,} of "
+                 f"{FREE_SEARCHES:,} free restaurant searches.")
     return text
 
 
 def run_plan(google, origin, destination, via, rules, max_off=2, trips=None, refresh=False):
     """(plan as text, whether every leg is within the limit)"""
     trip, reused = (trips or Trips()).load(google, origin, destination, via, max_off, refresh)
-    stops, legs = plan(google, origin, destination, trip.route, trip.stations, rules,
-                       trip.known)
-    text = plan_text(origin, destination, trip.route, trip.stations, stops, legs, rules)
-    return f"{text}\n{usage_text(google, reused)}", max(legs) <= rules.high
+    made = Plan(google, origin, destination, rules, trip, reused)
+    return f"{plan_text(made)}\n{usage_text(google, reused)}", made.safe
 
 
 def main():
@@ -899,11 +1128,15 @@ def main():
     parser.add_argument("--via", action="append", default=[], help="stop on the way; repeatable")
     parser.add_argument("--max-off", type=float, default=2, help="miles from route (default 2)")
     parser.add_argument("--max-requests", type=int, default=100,
-                        help="most station-search requests to make (default 100)")
+                        help="most searches to make (default 100)")
     parser.add_argument("--legs", type=float, nargs=3, default=(70, 100, 115),
                         metavar=("MIN", "TARGET", "MAX"), help="miles (default 70 100 115)")
     parser.add_argument("--date", type=date.fromisoformat, help="travel day, YYYY-MM-DD")
     parser.add_argument("--depart", type=time.fromisoformat, help="start time, HH:MM (24h)")
+    parser.add_argument("--lunch", type=time.fromisoformat,
+                        help="when to eat, HH:MM (24h); needs --date and --depart")
+    parser.add_argument("--lunch-pick", type=int, default=1, metavar="N",
+                        help="plan around lunch choice N (default 1)")
     parser.add_argument("--all", action="store_true",
                         help="list every station instead of planning stops")
     parser.add_argument("--inspect", action="store_true",
@@ -912,7 +1145,8 @@ def main():
     if args.depart and not args.date:
         parser.error("--depart needs --date")
     try:
-        rules = Rules(*args.legs, day=args.date, depart=args.depart)
+        rules = Rules(*args.legs, day=args.date, depart=args.depart,
+                      lunch=args.lunch, lunch_pick=args.lunch_pick)
         google = Google(get_key(), args.max_requests, Usage())
         if not (args.all or args.inspect):
             text, safe = run_plan(google, args.origin, args.destination, args.via, rules,

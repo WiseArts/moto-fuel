@@ -14,6 +14,7 @@ Put in the details that matter for your ride:
 - start and end points
 - travel day and time
 - your ideal miles per leg, plus a min and max
+- when you'd like to stop for lunch, if you want one planned
 
 It pulls in Google Maps data, checks the gas stations and distances along the way, and
 picks fuel stops that fit your ride. If a stretch is too long for your tank, you'll know
@@ -69,8 +70,10 @@ it stops making station searches after 300 until you restart it.
   your own bike**, below its real range.
 - `--date`: avoids stations closed that day. `--depart` checks them at your arrival
   time and an hour after.
+- `--lunch 12:00`: finds a sit-down lunch near where you'll be (needs `--date` and
+  `--depart`). `--lunch-pick 2` plans around the second choice instead.
 - `--max-off`: how far from the route to look, in miles (default 2).
-- `--max-requests`: stops a run before it makes more station searches than this
+- `--max-requests`: stops a run before it makes more searches than this
   (default 100).
 - `--inspect`: prints one raw station, to see what Google returns.
 
@@ -97,11 +100,23 @@ Flags: MUST TOP OFF (50+ miles without gas ahead), thin (25+), closed, long leg,
 premium unknown or not listed, low rating, few reviews. Cardlock/CNG, unverified
 and temporarily closed places are never chosen.
 
+### Lunch
+
+It searches only the stretch you'll be riding around lunchtime, and near any fuel stop
+within an hour of it. It leaves out fast food, counter-service spots like coffee and
+sandwich shops, places it knows will be closed, and anything under 4 stars or 30
+reviews. It prefers places within a mile of a fuel stop, at 4.2+ stars. You get up to
+three choices. Later arrival times allow 50 minutes for the meal, and the detour counts
+toward your leg limit.
+
 ## Cost
 
 Changing the date, departure time or leg lengths of a trip you just planned is free:
 the page and the MCP tool keep its stations in memory for up to an hour. They're never
 saved to disk, and closing the app clears them. "Refresh stations" searches again.
+
+Lunch usually adds 5 to 10 restaurant searches. Google counts those separately, with
+their own 1,000 free a month, then $35 per 1,000.
 
 The tool counts its searches each month and shows the total. The count is kept in
 `usage.log`, next to the code, and covers only this copy of the tool.
@@ -119,8 +134,8 @@ their own free 10,000. Check
   stop, and carry spare fuel where a miss would strand you.
 - Many stations have no premium data. "Not listed" doesn't mean it isn't sold.
 - Google only knows holiday hours for the next 7 days.
-- Arrival times assume 65 mph and 18 minutes per stop, with no meals, in the
-  starting point's time zone.
+- Arrival times assume 65 mph and 18 minutes per fuel stop, in the starting point's
+  time zone. The only meal they allow for is a planned lunch.
 - Google returns only a sample of stations for each search. The tool uses short
   searches and searches long gaps again, but could still miss one.
 - **No GPX export.** Google's terms don't allow exporting its station details or
@@ -134,19 +149,18 @@ you enter are sent to Google. Not affiliated with Google.
 
 ## Roadmap
 
-1. **Lunch stop:** a good sit-down place near a fuel stop, open when you get there.
-2. **Overnight stops:** split a trip into days, with well-reviewed small-town hotels
+1. **Overnight stops:** split a trip into days, with well-reviewed small-town hotels
    near dinner and fuel.
-3. **Riding outside the US:** kilometers, local fuel grades, and station checks that
+2. **Riding outside the US:** kilometers, local fuel grades, and station checks that
    work in more countries.
-4. **Branding and design:** a name, logo and colors that fit a full trip planner, and
+3. **Branding and design:** a name, logo and colors that fit a full trip planner, and
    a more polished page.
-5. **Swap a stop:** click another station on the strip and see the legs update.
-6. **Worth a stop:** attractions and roadside oddities near the route, with fuel
+4. **Swap a stop:** click another station on the strip and see the legs update.
+5. **Worth a stop:** attractions and roadside oddities near the route, with fuel
    replanned around your picks.
-7. **Map view:** the same plan on a Google map.
-8. **Better arrival times:** time zones.
-9. **Easier sharing:** a simpler way for friends to use it, without the terminal or a
+6. **Map view:** the same plan on a Google map.
+7. **Better arrival times:** time zones.
+8. **Easier sharing:** a simpler way for friends to use it, without the terminal or a
    Google key of their own.
 
 Maybe later: GPX export using OpenStreetMap stations.

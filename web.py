@@ -16,31 +16,36 @@ MAX_BODY = 20_000
 def plan_data(google, origin, destination, via, rules, trips, refresh=False):
     """Everything the page draws. 'mile' is the position on the route."""
     trip, reused = trips.load(google, origin, destination, via, refresh=refresh)
-    route, stations = trip.route, trip.stations
-    stops, legs = fuel.plan(google, origin, destination, route, stations, rules, trip.known)
-    bare = fuel.stretches(stations, route, rules)
-    notes = fuel.flags(stops, legs, bare, route, rules)
+    made = fuel.Plan(google, origin, destination, rules, trip, reused)
     fields = ("mile", "name", "address", "rating", "reviews", "open_24h", "premium")
+    places = ("mile", "name", "address", "rating", "reviews", "kind", "off_route",
+              "hours_known", "fuel_miles")
 
     def clock(at):
         return f"{at.hour % 12 or 12}:{at:%M %p}"
 
-    def arrive(i):
-        at = rules.arrival(sum(legs[:i + 1]), i)
+    def moment(at):
         return f"{at:%a} {clock(at)}" if at else None
 
+    meal = made.rules.meal
     return {
         "origin": origin, "destination": destination,
-        "miles": route.miles, "legs": legs, "limit": rules.high,
-        "safe": max(legs) <= rules.high, "hours_checked": bool(rules.day),
-        "stops": [{**{f: s[f] for f in fields}, "arrive": arrive(i), "flags": notes[i]}
-                  for i, s in enumerate(stops)],
-        "end": {"arrive": arrive(len(stops)), "flags": notes[-1]},
+        "miles": trip.route.miles, "legs": made.legs, "limit": rules.high,
+        "safe": made.safe, "hours_checked": bool(rules.day),
+        "stops": [{**{f: s[f] for f in fields}, "arrive": moment(made.arrival(i)),
+                   "flags": made.flags[i]} for i, s in enumerate(made.stops)],
+        "end": {"arrive": moment(made.arrival(len(made.stops))), "flags": made.flags[-1]},
+        "lunch": {
+            "choices": [{**{f: c[f] for f in places}, "stop": made.beside(c),
+                         "chosen": c is meal} for c in made.lunches],
+            "after": made.meal_after() if meal else None,
+            "arrive": moment(made.meal_arrival()) if meal else None,
+            "note": made.lunch_note},
         "stretches": [{"miles": n, "from": a, "to": b, "dry": n >= fuel.DRY_MILES}
-                      for n, a, b in bare],
-        "stations": [{f: s[f] for f in fields} for s in stations if not s["doubt"]],
+                      for n, a, b in made.bare],
+        "stations": [{f: s[f] for f in fields} for s in trip.stations if not s["doubt"]],
         "reused": reused, "loaded": clock(trip.loaded), "searches": google.searches,
-        "links": fuel.map_links(origin, destination, route, stops),
+        "links": made.links,
     }
 
 
@@ -66,7 +71,8 @@ class Planner:
                 self.left -= google.searches
 
     def used(self):
-        return {"month": self.usage.month(), "free": fuel.FREE_SEARCHES}
+        return {"month": self.usage.month(), "meals": self.usage.month("meals"),
+                "free": fuel.FREE_SEARCHES}
 
 
 def handler(planner):

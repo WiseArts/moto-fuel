@@ -5,6 +5,7 @@ import json
 import os
 import sys
 import unittest
+from unittest import mock
 import urllib.parse
 from datetime import date, datetime, time
 
@@ -45,7 +46,8 @@ class FakeGoogle(fuel.Google):
     def post(self, url, body, fields):
         line = fuel.decode(body["searchAlongRouteParameters"]["polyline"]["encodedPolyline"])
         low, high = min(p[0] for p in line), max(p[0] for p in line)
-        hits = [p for p in self.places
+        food = body["includedType"] == "restaurant"
+        hits = [p for p in self.places if ("restaurant" in p.get("types", [])) == food
                 if low - 1e-4 <= p["location"]["latitude"] <= high + 1e-4][:self.SAMPLE]
         at = int(body.get("pageToken", 0))
         page = {"places": hits[at:at + 20]}
@@ -305,7 +307,7 @@ class MemoryTests(unittest.TestCase):
         text, _ = fuel.run_plan(again, " 0 ", "200", [], fuel.Rules(50, 60, 145), trips=trips)
         self.assertGreater(first.searches, 0)
         self.assertEqual(again.searches, 0)
-        self.assertIn("no new searches", text)
+        self.assertIn("No new searches", text)
         trips.load(refreshed, "0", "200", refresh=True)
         self.assertEqual(refreshed.searches, first.searches)
         trips.load(other, "0", "200", ["50"])
@@ -347,6 +349,117 @@ class MemoryTests(unittest.TestCase):
             usage.add(7)
             self.assertEqual(usage.month(), google.searches + 7)
         self.assertEqual(fuel.Usage("/no/such/folder/usage.log").month(), 0)
+
+
+def cafe(pid, mile, off=0.1, **changes):
+    return place(pid, mile, off, **{
+        "types": ["restaurant"], "rating": 4.6, "userRatingCount": 400,
+        "formattedAddress": f"{pid} St", "regularOpeningHours": GOOD["regularOpeningHours"],
+        **changes})
+
+
+class DetourGoogle(CountedGoogle):
+    """Lunch adds 8 miles to the leg it's in."""
+
+    def route(self, origin, destination, via=()):
+        return fuel.Route(north(400), 400)
+
+    def leg_miles(self, start, end, via=()):
+        return super().leg_miles(start, end) + 8 * len(via)
+
+
+class LunchTests(unittest.TestCase):
+    gas = [place(f"s{m}", m, **GOOD) for m in range(10, 400, 10)]
+
+    def make(self, cafes, trips=None, **rules):
+        google = DetourGoogle(self.gas + cafes)
+        trip, reused = (trips or fuel.Trips()).load(google, "0", "400")
+        rules = {"day": date(2027, 6, 5), "depart": time(8), "lunch": time(12), **rules}
+        self.google = google
+        return fuel.Plan(google, "0", "400", fuel.Rules(**rules), trip, reused)
+
+    def names(self, made):
+        return [c["name"] for c in made.lunches]
+
+    def test_finds_a_place_near_lunchtime_and_not_elsewhere(self):
+        made = self.make([cafe("breakfast", 60), cafe("noon", 215), cafe("late", 390)])
+        self.assertEqual(self.names(made), ["noon"])
+        late = made.meal_arrival() - datetime(2027, 6, 5, 12)
+        self.assertLess(abs(late.total_seconds()), 20 * 60)
+
+    def test_leaves_out_fast_food_poor_closed_and_little_known_places(self):
+        made = self.make([
+            cafe("burgers", 211, types=["restaurant", "fast_food_restaurant"]),
+            cafe("poor", 212, rating=3.4), cafe("new", 213, userRatingCount=5),
+            cafe("saturday off", 214, **weekly([0, 1, 2, 3, 4, 5], 10, 20)),
+            cafe("dinner only", 215, **weekly(range(7), 17, 22)),
+            cafe("shut", 216, businessStatus="CLOSED_TEMPORARILY"), cafe("good", 217)])
+        self.assertEqual(self.names(made), ["good"])
+
+    def test_prefers_a_place_beside_a_fuel_stop(self):
+        stop = min((s["mile"] for s in self.make([]).stops), key=lambda m: abs(m - 215))
+        made = self.make([cafe("alone", 224), cafe("beside", stop - 0.3)])
+        self.assertEqual(self.names(made)[0], "beside")
+        self.assertEqual(made.stops[made.beside(made.lunches[0]) - 1]["mile"], stop)
+        self.assertEqual(made.meal_after(), made.beside(made.lunches[0]))   # fuel, then eat
+
+    def test_later_arrivals_move_and_earlier_ones_dont(self):
+        plain, made = self.make([]), self.make([cafe("noon", 215)])
+        self.assertEqual(plain.arrival(0), made.arrival(0))
+        moved = made.arrival(len(made.stops)) - plain.arrival(len(plain.stops))
+        self.assertGreaterEqual(moved.total_seconds() / 60, fuel.LUNCH_MINUTES)
+
+    def test_detour_counts_toward_the_limit(self):
+        made = self.make([cafe("noon", 215, 1.5)])
+        self.assertAlmostEqual(sum(made.legs), 408, places=1)
+        self.assertTrue(made.safe)
+        self.assertLessEqual(max(made.legs), 115)
+
+    def test_replans_when_lunch_makes_a_later_station_close(self):
+        shuts = {**GOOD, **weekly(range(7), 6, 15)}
+        gas, self.gas = self.gas, [
+            {**s, **shuts} if s["id"] == "s310" else s for s in self.gas]
+        made = self.make([cafe("noon", 215)])
+        self.gas = gas
+        self.assertNotIn("CLOSED AT ARRIVAL", str(made.flags))
+
+    def test_warns_if_replanning_moves_lunch_past_closing(self):
+        self.assertEqual(self.make([cafe("noon", 215)]).lunch_note, "")
+        with mock.patch.object(fuel.Plan, "meal_arrival",
+                               return_value=datetime(2027, 6, 5, 23, 30)):
+            made = self.make([cafe("noon", 215, **weekly(range(7), 10, 20))])
+        self.assertIn("looks closed", made.lunch_note)
+
+    def test_picking_another_place_is_free_and_undoes_cleanly(self):
+        cafes, trips = [cafe("one", 210), cafe("two", 222, rating=4.3)], fuel.Trips()
+        first = self.make(cafes, trips)
+        second = self.make(cafes, trips, lunch_pick=2)
+        self.assertEqual(self.google.searches, 0)
+        self.assertEqual(second.rules.meal["name"], self.names(first)[1])
+        without = self.make(cafes, trips, lunch=None)
+        self.assertAlmostEqual(sum(without.legs), 400, places=1)
+        self.assertEqual(self.google.searches, 0)
+
+    def test_says_when_there_is_no_lunch(self):
+        self.assertIn("No well-rated", self.make([]).lunch_note)
+        made = self.make([cafe("noon", 215)], lunch=time(22))
+        self.assertIn("outside", made.lunch_note)
+        self.assertEqual(self.google.meal_searches, 0)
+        with self.assertRaises(fuel.FuelError):
+            fuel.Rules(lunch=time(12))
+
+    def test_text_link_and_counts(self):
+        with tempfile.TemporaryDirectory() as folder:
+            google = DetourGoogle(self.gas + [cafe("noon", 215), cafe("other", 222)])
+            google.usage = fuel.Usage(os.path.join(folder, "usage.log"))
+            text, _ = fuel.run_plan(google, "0", "400", [], fuel.Rules(
+                day=date(2027, 6, 5), depart=time(8), lunch=time(12)))
+            self.assertEqual(google.usage.month("meals"), google.meal_searches)
+            self.assertEqual(google.usage.month(), google.searches - google.meal_searches)
+        self.assertGreater(google.meal_searches, 0)
+        self.assertIn("LUNCH: ", text)
+        self.assertIn("Other lunch choices:", text)
+        self.assertIn("+St", text[text.index("https://"):])
 
 
 class McpTests(unittest.TestCase):
@@ -394,6 +507,8 @@ class McpTests(unittest.TestCase):
     def test_bad_arguments_are_tool_errors(self):
         for bad in ({"origin": "0"}, {"origin": "0", "destination": "200", "date": "June"},
                     {"origin": "0", "destination": "200", "depart": "06:00"},
+                    {"origin": "0", "destination": "200", "lunch": "12:00"},
+                    {"origin": "0", "destination": "200", "lunch_pick": 9},
                     {"origin": "0", "destination": "200", "max_leg": 50}):
             [reply] = self.talk(self.ask(**bad))
             self.assertTrue(reply["result"]["isError"], bad)
