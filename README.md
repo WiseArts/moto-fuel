@@ -8,8 +8,8 @@ from freeway exit numbers. Google Maps said 141, which is past what my bike can
 do on a tank. This tool exists so that can't happen quietly: it measures every
 leg, and if no station can keep a leg under your limit, it says so.
 
-One Python file, no dependencies, Python 3.9+. Works from the command line or as
-an MCP tool for AI apps.
+Plain Python 3.9+, no dependencies. Works as a page in your browser, from the
+command line, or as an MCP tool for AI apps.
 
 ## What you get
 
@@ -38,6 +38,16 @@ your phone. Trips with more than nine stops get several links.
 Your key stays on your computer and is sent only to Google.
 
 ## Use
+
+### In your browser
+
+    python3 fuel.py --web
+
+This opens a page on your own computer. Enter a trip to see its stops, legs, and
+dry stretches on a strip drawn to scale. Only your computer can open the page, and
+it stops after 300 station searches until you restart it.
+
+### Command line
 
     python3 fuel.py "Fallon, NV" "Delta, UT"
     python3 fuel.py "Fallon, NV" "Delta, UT" --date 2027-06-05 --depart 06:00
@@ -106,12 +116,10 @@ you enter are sent to Google. Not affiliated with Google.
 
 ## Roadmap
 
-1. **Local web page:** enter a trip and see stops, legs and dry stretches on a
-   to-scale strip.
-2. **Swap a stop:** click another station and see the legs update.
-3. **Map view:** the same plan on a Google map.
-4. **Multi-day trips:** plan each day around overnight stops.
-5. **Better arrival times:** meal stops and time zones.
+1. **Swap a stop:** click another station on the strip and see the legs update.
+2. **Map view:** the same plan on a Google map.
+3. **Multi-day trips:** plan each day around overnight stops.
+4. **Better arrival times:** meal stops and time zones.
 
 Maybe later: GPX export using OpenStreetMap stations.
 

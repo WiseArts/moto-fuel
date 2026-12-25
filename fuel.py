@@ -691,6 +691,28 @@ TOOL = {
 }
 
 
+def read_args(args):
+    """(origin, destination, via, rules) from an app's JSON, checked."""
+    if not isinstance(args, dict):
+        raise FuelError("Expected a set of named values.")
+    for name in ("origin", "destination"):
+        if not isinstance(args.get(name), str) or not args[name].strip():
+            raise FuelError(f"'{name}' is required.")
+    via = args.get("via") or []
+    if not isinstance(via, list) or not all(isinstance(v, str) for v in via):
+        raise FuelError("'via' must be a list of places.")
+    if args.get("depart") and not args.get("date"):
+        raise FuelError("'depart' needs 'date'.")
+    try:
+        day = date.fromisoformat(args["date"]) if args.get("date") else None
+        depart = time.fromisoformat(args["depart"]) if args.get("depart") else None
+        legs = [float(args.get(name) or usual) for name, usual in
+                (("min_leg", 70), ("target_leg", 100), ("max_leg", 115))]
+    except (TypeError, ValueError) as err:
+        raise FuelError(f"Bad value: {err}") from None
+    return args["origin"], args["destination"], via, Rules(*legs, day=day, depart=depart)
+
+
 class Server:
     """A minimal MCP server over stdio: one JSON message per line."""
 
@@ -699,28 +721,13 @@ class Server:
         self.left = MCP_SEARCH_LIMIT
 
     def call(self, args):
-        for name in ("origin", "destination"):
-            if not isinstance(args.get(name), str) or not args[name].strip():
-                raise FuelError(f"'{name}' is required.")
-        via = args.get("via") or []
-        if not isinstance(via, list) or not all(isinstance(v, str) for v in via):
-            raise FuelError("'via' must be a list of places.")
-        if args.get("depart") and not args.get("date"):
-            raise FuelError("'depart' needs 'date'.")
-        try:
-            day = date.fromisoformat(args["date"]) if args.get("date") else None
-            depart = time.fromisoformat(args["depart"]) if args.get("depart") else None
-            legs = [float(args.get(name) or usual) for name, usual in
-                    (("min_leg", 70), ("target_leg", 100), ("max_leg", 115))]
-        except (TypeError, ValueError) as err:
-            raise FuelError(f"Bad value: {err}") from None
+        origin, destination, via, rules = read_args(args)
         if self.left <= 0:
             raise FuelError(f"This session has used its {MCP_SEARCH_LIMIT} station searches. "
                             "Restart the server to continue.")
         google = self.connect(min(100, self.left))
         try:
-            return run_plan(google, args["origin"], args["destination"], via,
-                            Rules(*legs, day=day, depart=depart))[0]
+            return run_plan(google, origin, destination, via, rules)[0]
         finally:
             self.left -= google.searches
 
@@ -781,11 +788,16 @@ def run_plan(google, origin, destination, via, rules, max_off=2):
 
 
 def main():
+    if sys.argv[1:2] == ["--web"]:
+        import web
+        web.serve(open_browser="--no-open" not in sys.argv[2:])
+        return
     if sys.argv[1:] == ["--mcp"]:
         Server().serve(sys.stdin, sys.stdout)
         return
     parser = argparse.ArgumentParser(
-        description=__doc__, epilog="Run with only --mcp to serve AI apps over MCP.")
+        description=__doc__, epilog="Run with only --web for a page in your browser, or "
+        "only --mcp to serve AI apps over MCP.")
     parser.add_argument("origin")
     parser.add_argument("destination")
     parser.add_argument("--via", action="append", default=[], help="stop on the way; repeatable")

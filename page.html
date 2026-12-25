@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>moto-fuel</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --page: #eef1f0; --panel: #fff; --ink: #17211d; --soft: #55635d; --line: #c9d1cd;
+  --sign: #00613f; --road: #aab4af; --dry: #b3261e; --thin: #f2b01e; --field: #fff;
+  --focus: #0b57d0;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --page: #141917; --panel: #1e2522; --ink: #e8eeeb; --soft: #a5b2ac; --line: #3a4540;
+    --sign: #00704a; --road: #56625c; --dry: #d9483f; --thin: #f2b01e; --field: #141917;
+    --focus: #8ab4f8;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--ink);
+  font: 16px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+main { max-width: 1120px; margin: 0 auto; padding: 24px 20px 64px; }
+h1 { font-size: 1.25rem; margin: 0 0 16px; }
+h2 { font-size: 1.05rem; margin: 32px 0 12px; }
+:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+
+form { background: var(--panel); border-radius: 10px; padding: 18px;
+  display: grid; gap: 14px; grid-template-columns: repeat(12, 1fr); }
+label, fieldset { font-size: .875rem; color: var(--soft); }
+label { display: block; }
+.w6 { grid-column: span 6; } .w4 { grid-column: span 4; }
+input, textarea { display: block; width: 100%; margin-top: 4px; padding: 9px 10px;
+  font: inherit; font-size: 1rem; color: var(--ink); background: var(--field);
+  border: 1px solid var(--line); border-radius: 6px; }
+textarea { resize: vertical; min-height: 44px; }
+fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
+.three { display: flex; gap: 8px; }
+.three label { flex: 1; min-width: 0; }
+button { font: inherit; font-weight: 600; color: #fff; background: var(--sign); border: 0;
+  border-radius: 6px; padding: 11px 20px; cursor: pointer; }
+button:disabled { opacity: .6; cursor: progress; }
+.go { grid-column: 1 / -1; display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+#status { color: var(--soft); }
+#status.error { color: var(--dry); font-weight: 600; }
+
+.sign { margin-top: 28px; background: var(--sign); color: #fff; border-radius: 12px; padding: 5px; }
+.sign > div { border: 2px solid #fff; border-radius: 8px; padding: 14px 18px;
+  display: flex; flex-wrap: wrap; gap: 6px 28px; align-items: baseline; }
+.sign strong { font-size: 1.4rem; line-height: 1.2; flex: 1 1 280px; overflow-wrap: anywhere; }
+.sign span { font-variant-numeric: tabular-nums; }
+.unsafe { background: var(--dry); color: #fff; border-radius: 8px; padding: 14px 18px;
+  margin-top: 14px; font-weight: 600; }
+
+.scroll { overflow-x: auto; background: var(--panel); border-radius: 10px; margin-top: 14px; }
+.strip { position: relative; height: 160px; margin: 0 34px; }
+.strip > * { position: absolute; }
+.leg { top: 20px; height: 20px; text-align: center; font-weight: 600; font-size: .95rem;
+  font-variant-numeric: tabular-nums; white-space: nowrap; }
+.leg::after { content: ""; position: absolute; left: 5px; right: 5px; top: 25px;
+  border-top: 2px solid var(--line); }
+.leg.over { color: var(--dry); } .leg.over::after { border-color: var(--dry); }
+.road { top: 64px; height: 26px; left: 0; right: 0; background: var(--road); border-radius: 4px; }
+.gap { top: 64px; height: 26px; line-height: 26px; text-align: center; overflow: hidden;
+  font-size: .8125rem; font-weight: 600; white-space: nowrap; }
+.gap.dry { background: var(--dry); color: #fff; } .gap.thin { background: var(--thin); color: #2a1d00; }
+.stop { top: 61px; width: 32px; height: 32px; margin-left: -16px; border-radius: 50%;
+  background: var(--panel); color: var(--ink); border: 3px solid var(--ink); font-weight: 700;
+  text-align: center; line-height: 26px; font-size: .9375rem; z-index: 2; }
+.tick { top: 98px; width: 9px; height: 18px; margin-left: -4px; }
+.tick::before { content: ""; position: absolute; left: 3px; width: 2px; height: 100%;
+  background: var(--soft); }
+.tick:hover::before { background: var(--focus); width: 4px; left: 2px; }
+.mark { top: 126px; font-size: .8125rem; color: var(--soft); transform: translateX(-50%);
+  font-variant-numeric: tabular-nums; white-space: nowrap; }
+#near { padding: 0 18px; margin: 10px 0 0; font-size: .9375rem; color: var(--soft); min-height: 2.4em; }
+
+ol { list-style: none; margin: 0; padding: 0; background: var(--panel); border-radius: 10px; }
+ol li { display: grid; grid-template-columns: 34px 78px 1fr auto; gap: 4px 14px; padding: 14px 18px;
+  border-top: 1px solid var(--line); }
+ol li:first-child { border-top: 0; }
+.n { font-weight: 700; } .mi { font-variant-numeric: tabular-nums; font-weight: 600; }
+.what { min-width: 0; overflow-wrap: anywhere; } .what b { display: block; }
+.what div { color: var(--soft); font-size: .9375rem; }
+.what .flags { color: var(--ink); } .what .flags.bad { color: var(--dry); font-weight: 600; }
+.links { margin: 18px 0; display: flex; gap: 10px; flex-wrap: wrap; }
+.links a { color: #fff; background: var(--sign); padding: 11px 18px; border-radius: 6px;
+  font-weight: 600; text-decoration: none; }
+details { margin-top: 24px; } summary { cursor: pointer; font-weight: 600; }
+.tablewrap { overflow-x: auto; }
+table { border-collapse: collapse; margin-top: 10px; font-size: .9375rem; min-width: 640px; width: 100%; }
+th, td { text-align: left; padding: 6px 12px 6px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
+.note { color: var(--soft); font-size: .9375rem; max-width: 70ch; }
+@media (max-width: 700px) {
+  .w6, .w4 { grid-column: 1 / -1; }
+  ol li { grid-template-columns: 28px 1fr auto; }
+  ol .what { grid-column: 2 / -1; grid-row: 2; }
+}
+</style>
+</head>
+<body>
+<main>
+<h1>moto-fuel</h1>
+<form id="trip">
+  <label class="w6">Start<input name="origin" required autocomplete="off"></label>
+  <label class="w6">End<input name="destination" required autocomplete="off"></label>
+  <label class="w4">Pass through (optional, one per line)<textarea name="via" rows="1"></textarea></label>
+  <div class="w4 three">
+    <label>Travel day<input name="date" type="date"></label>
+    <label>Leave at<input name="depart" type="time"></label>
+  </div>
+  <fieldset class="w4" aria-label="Miles per leg">
+    <div class="three">
+      <label>Min leg (mi)<input name="min_leg" type="number" min="1" value="70" required></label>
+      <label>Target (mi)<input name="target_leg" type="number" min="1" value="100" required></label>
+      <label>Limit (mi)<input name="max_leg" type="number" min="1" value="115" required></label>
+    </div>
+  </fieldset>
+  <div class="go"><button>Plan fuel stops</button><span id="status" role="status"></span></div>
+</form>
+<div id="result"></div>
+</main>
+<script>
+const form = document.getElementById("trip"), status = document.getElementById("status");
+const result = document.getElementById("result"), button = form.querySelector("button");
+
+function make(tag, className, ...children) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  node.append(...children.filter(c => c !== null && c !== undefined));
+  return node;
+}
+const round = n => Math.round(n).toString();
+const hours = s => ({true: "24h", false: "not 24h"})[s.open_24h] || "24h unknown";
+const stars = s => s.rating ? `${s.rating} stars (${s.reviews})` : "no rating";
+const serious = f => /^(OVER|MUST|CLOSED)/.test(f);
+
+function say(text, error) {
+  status.textContent = text;
+  status.className = error ? "error" : "";
+}
+
+form.addEventListener("submit", async event => {
+  event.preventDefault();
+  const data = Object.fromEntries(new FormData(form));
+  data.via = data.via.split("\n").map(v => v.trim()).filter(Boolean);
+  if (data.depart && !data.date) return say("Pick a travel day to use a departure time.", true);
+  button.disabled = true;
+  result.replaceChildren();
+  say("Finding stations and checking distances. This takes about 10 seconds.");
+  try {
+    const response = await fetch("/plan", {method: "POST", body: JSON.stringify(data),
+      headers: {"Content-Type": "application/json"}});
+    const plan = await response.json();
+    if (!response.ok) throw new Error(plan.error);
+    draw(plan);
+    say("");
+  } catch (error) {
+    say(error instanceof TypeError ? "Can't reach moto-fuel. Is it still running?" : error.message, true);
+  }
+  button.disabled = false;
+});
+
+function strip(plan) {
+  const at = mile => `${100 * mile / plan.miles}%`;
+  const place = (node, mile, end) => {
+    node.style.left = at(mile);
+    if (end !== undefined) node.style.width = at(end - mile);
+    return node;
+  };
+  const box = make("div", "strip"), marks = [0, ...plan.stops.map(s => s.mile), plan.miles];
+  // Wide screens fit 1,000 miles; phones scroll, so labels clear the stop circles.
+  box.style.minWidth = `${plan.miles * (matchMedia("(max-width: 700px)").matches ? 2 : 0.95)}px`;
+  box.append(make("div", "road"));
+  plan.legs.forEach((leg, i) => box.append(place(
+    make("div", leg > plan.limit ? "leg over" : "leg", `${round(leg)} mi`), marks[i], marks[i + 1])));
+  for (const s of plan.stretches) {
+    const kind = s.dry ? "dry" : "thin";
+    box.append(place(make("div", `gap ${kind}`, `${round(s.miles)} ${kind}`), s.from, s.to));
+  }
+  for (const s of plan.stations) {
+    const tick = place(make("div", "tick"), s.mile);
+    tick.dataset.about = `Mile ${round(s.mile)}: ${s.name}, ${s.address}. ${stars(s)}, ${hours(s)}, premium ${s.premium}.`;
+    box.append(tick);
+  }
+  plan.stops.forEach((s, i) => box.append(place(make("div", "stop", String(i + 1)), s.mile)));
+  const step = plan.miles > 250 ? 100 : plan.miles > 80 ? 50 : 10;
+  for (let m = 0; m < plan.miles - step * .4; m += step) box.append(place(make("div", "mark", String(m)), m));
+  box.append(place(make("div", "mark", round(plan.miles)), plan.miles));
+  return box;
+}
+
+function row(n, leg, name, address, facts, flags, arrive) {
+  const what = make("div", "what", make("b", "", name));
+  if (address) what.append(make("div", "", address));
+  if (facts) what.append(make("div", "", facts));
+  const bad = flags.filter(serious), mild = flags.filter(f => !serious(f));
+  if (bad.length) what.append(make("div", "flags bad", bad.join(", ")));
+  if (mild.length) what.append(make("div", "flags", mild.join(", ")));
+  return make("li", "", make("span", "n", n), make("span", "mi", `${round(leg)} mi`), what,
+    make("span", "", arrive || ""));
+}
+
+function draw(plan) {
+  const total = plan.legs.reduce((a, b) => a + b, 0), count = plan.stops.length;
+  result.append(make("section", "sign", make("div", "",
+    make("strong", "", `${plan.origin} to ${plan.destination}`),
+    make("span", "", `${round(total)} miles`),
+    make("span", "", `${count} fuel stop${count === 1 ? "" : "s"}`),
+    make("span", "", `Longest leg ${round(Math.max(...plan.legs))} mi`))));
+  if (!plan.safe) result.append(make("p", "unsafe",
+    `Not safe as planned: a leg is over ${plan.limit} miles and no usable station can split it. Change the route or carry fuel.`));
+
+  const near = make("p", "", "Each small tick is another usable station. Point at or tap one to see it.");
+  near.id = "near";
+  const road = strip(plan);
+  road.addEventListener("pointerover", e => { if (e.target.dataset.about) near.textContent = e.target.dataset.about; });
+  const scroll = make("div", "scroll", road);
+  scroll.tabIndex = 0;
+  scroll.setAttribute("role", "group");
+  scroll.setAttribute("aria-label", "Route drawn to scale. The same stops are listed below.");
+  result.append(scroll, near);
+
+  result.append(make("h2", "", "Stops"), make("ol", "",
+    ...plan.stops.map((s, i) => row(String(i + 1), plan.legs[i], s.name, s.address,
+      `${stars(s)}, ${hours(s)}`, s.flags, s.arrive)),
+    row("", plan.legs[count], plan.destination, "", "", plan.end.flags, plan.end.arrive)));
+
+  const links = make("div", "links");
+  plan.links.forEach((url, i) => {
+    const link = make("a", "", plan.links.length > 1 ? `Open part ${i + 1} in Google Maps` : "Open in Google Maps");
+    link.href = url; link.target = "_blank"; link.rel = "noopener noreferrer";
+    links.append(link);
+  });
+  result.append(links);
+
+  const body = make("tbody", "", ...plan.stations.map(s => make("tr", "", ...[round(s.mile),
+    `${s.name}, ${s.address}`, stars(s), hours(s), s.premium].map(v => make("td", "", v)))));
+  result.append(make("p", "note", "Assumes a full tank at the start. Leg miles are Google's driving distances. "
+    + (plan.hours_checked ? "" : "Opening hours weren't checked: pick a travel day to check them. ")
+    + "Arrival times leave out meals and time zone changes. Data: Google Maps"),
+    make("details", "", make("summary", "", `All ${plan.stations.length} usable stations`),
+      make("div", "tablewrap", make("table", "", make("thead", "", make("tr", "",
+        ...["Mile", "Station", "Rating", "Hours", "Premium"].map(h => make("th", "", h)))), body))));
+}
+</script>
+</body>
+</html>
